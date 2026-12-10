@@ -56,7 +56,7 @@ pub(crate) async fn install_mod_market_item(
     let state = state.inner().clone();
     let directory = nte_dps_tool::storage::paths::toolkit_dir();
     tauri::async_runtime::spawn_blocking(move || {
-        let catalog = fetch_mod_market_catalog()?;
+        let (catalog, raw) = fetch_mod_market_reply()?;
         let item = find_mod_market_item(&catalog, &id).map_err(CommandError::from_mod_market)?;
         let bytes = update_http::get_bytes(&item.package_url, item.package_size as usize)
             .map_err(|_| CommandError::mod_market_download_failed())?;
@@ -75,6 +75,8 @@ pub(crate) async fn install_mod_market_item(
         }
         nte_dps_tool::core::mod_market::install_component(&directory, item, &verified)
             .map_err(CommandError::from_mod_market)?;
+        nte_dps_tool::core::mod_market::write_received_component_manifest(&directory, &raw, item)
+            .map_err(CommandError::from_mod_market)?;
         Ok(true)
     })
     .await
@@ -83,6 +85,11 @@ pub(crate) async fn install_mod_market_item(
 
 fn fetch_mod_market_catalog()
 -> Result<nte_dps_tool::core::mod_market::ModMarketCatalog, CommandError> {
+    fetch_mod_market_reply().map(|(catalog, _)| catalog)
+}
+
+fn fetch_mod_market_reply()
+-> Result<(nte_dps_tool::core::mod_market::ModMarketCatalog, Vec<u8>), CommandError> {
     let bytes = update_http::get_bytes(MOD_MARKET_CATALOG_URL, MAX_MOD_MARKET_CATALOG_BYTES)
         .map_err(|error| {
             log::error!("Mod Market catalog download failed: {error}");
@@ -98,5 +105,5 @@ fn fetch_mod_market_catalog()
     catalog
         .mods
         .retain(|item| !item.id.eq_ignore_ascii_case("nte_pluginperformance"));
-    Ok(catalog)
+    Ok((catalog, bytes))
 }

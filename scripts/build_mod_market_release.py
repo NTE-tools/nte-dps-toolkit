@@ -3,6 +3,7 @@ import argparse
 import datetime
 import hashlib
 import json
+from base64 import b64decode
 from pathlib import Path
 import struct
 
@@ -78,15 +79,38 @@ def read_component(path, kind):
     return data
 
 
+def read_component_proof(path, candidates):
+    """Pass through the existing Calc signature; official signing stays off this script."""
+    if not 0 < path.stat().st_size <= 80 * 1024:
+        raise ValueError("Shared component proof size is invalid")
+    proof = json.loads(path.read_bytes())
+    if not isinstance(proof, dict) or proof.keys() != {"payload", "signature"}:
+        raise ValueError("Invalid shared component proof")
+    if not isinstance(proof["payload"], str) or not 0 < len(proof["payload"].encode("utf-8")) <= 64 * 1024:
+        raise ValueError("Invalid shared component proof payload")
+    if not isinstance(proof["signature"], str) or len(b64decode(proof["signature"], validate=True)) != 384:
+        raise ValueError("Invalid shared component proof signature size")
+    payload = json.loads(proof["payload"])
+    actual = {
+        source.removeprefix("game/"): {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        for (_, _, source, *_), data in candidates if source.startswith("game/")
+    }
+    if not isinstance(payload, dict) or payload.get("schema") != "nte.shared-component-approval/2" or payload.get("members") != actual:
+        raise ValueError("Shared component proof does not match the independently published DLLs")
+    return proof
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-dir", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--source-commit", required=True)
+    parser.add_argument("--shared-component-proof", type=Path)
     args = parser.parse_args()
     now = datetime.datetime.now(datetime.timezone.utc)
     # Read and validate the complete candidate set before creating the output.
     candidates = [(entry, read_component(args.release_dir / entry[2], entry[1])) for entry in COMPONENTS]
+    proof = read_component_proof(args.shared_component_proof, candidates) if args.shared_component_proof else None
     args.output.mkdir(parents=True, exist_ok=False)
     packages = args.output / "v3/packages"
     packages.mkdir(parents=True)
@@ -106,7 +130,10 @@ def main():
             "version": version, "author": "NTE", "capabilities": [],
             "artifact": {"url": BASE_URL + "packages/" + filename, "size": len(data), "sha256": sha},
         })
-    payload = encoded({"schema": 6, "published_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mods": items})
+    catalog = {"schema": 6, "published_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mods": items}
+    if proof is not None:
+        catalog["shared_components"] = proof
+    payload = encoded(catalog)
     (args.output / "payload.json").write_bytes(payload)
     release_id = hashlib.sha256(payload).hexdigest()
     manifest = {"releaseId": release_id, "sourceCommit": args.source_commit, "components": [

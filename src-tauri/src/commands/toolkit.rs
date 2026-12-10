@@ -4,6 +4,10 @@ use crate::{
     windows::{console, main_dps},
 };
 use nte_dps_tool::{
+    core::mod_market::{
+        deploy_signed_shared_proxy, shared_proxy_evidence_available,
+        signed_shared_proxy_input_differs, verify_existing_shared_proxy,
+    },
     core::toolkit::{
         CombatStatus, DataMode, classify_loader_receipt, command_id, read_loader_receipt,
         valid_plugin_file, validate_combat_status,
@@ -196,8 +200,20 @@ fn validate_data_source_window(window: &WebviewWindow) -> Result<(), CommandErro
 
 fn snapshot(state: &AppState) -> PluginPanel {
     let mode = state.data_mode();
+    let method = state.mod_studio_loading_method();
+    let configured = state.proxy_game_directory();
+    let cache = nte_dps_tool::storage::paths::toolkit_dir();
+    // Existing UI only needs to know whether it can ask the backend to prepare the host.
+    // A catalog's presence allows that check; signatures and bytes are checked on the action.
+    let components_ready = runtime_directory(&cache, method).is_ok()
+        || (method == ModStudioLoadingMethod::Proxy
+            && mode == DataMode::Plugin
+            && nte_dps_tool::platform::game_directory::toolkit_game_directory(
+                configured.as_deref().map(std::path::Path::new),
+            )
+            .is_ok_and(|directory| shared_proxy_evidence_available(&directory)));
     let mut result = PluginPanel {
-        game_directory: state.proxy_game_directory(),
+        game_directory: configured,
         connection_identity: None,
         collector_active: matches!(
             state.capture_phase(),
@@ -207,16 +223,12 @@ fn snapshot(state: &AppState) -> PluginPanel {
         ),
         capabilities: vec![],
         mode,
-        loading_method: state.mod_studio_loading_method(),
+        loading_method: method,
         connection: PluginConnection::NotRequested,
         plugins: vec![],
         combat: None,
         operation: None,
-        components_ready: runtime_directory(
-            &nte_dps_tool::storage::paths::toolkit_dir(),
-            state.mod_studio_loading_method(),
-        )
-        .is_ok(),
+        components_ready,
     };
     // Capture mode never probes or initializes any plugin IPC.
     if mode == DataMode::PacketCapture {
@@ -654,14 +666,14 @@ pub(crate) async fn launch_plugin_host(
         if force_overwrite && method != ModStudioLoadingMethod::Proxy {
             return Err(CommandError::from(ToolkitError::Busy));
         }
-        let runtime = runtime_directory(&root, method)?;
         if method == ModStudioLoadingMethod::Proxy {
-            deploy_proxy_host(&state, &runtime, force_overwrite)?;
+            prepare_proxy_host(&state, &root, force_overwrite)?;
             return Ok(HostLaunchResult {
                 panel: snapshot(&state),
                 outcome: "proxyDeployed",
             });
         }
+        runtime_directory(&root, method)?;
         let root = std::fs::canonicalize(root)
             .map_err(|_| CommandError::from(ToolkitError::Unavailable))?;
         let runtime = root.join("game");
@@ -704,20 +716,11 @@ pub(crate) async fn launch_plugin_host(
     .map_err(|_| CommandError::from(ToolkitError::Failed))?
 }
 
-fn deploy_proxy_host(
+fn prepare_proxy_host(
     state: &AppState,
-    runtime: &std::path::Path,
+    root: &std::path::Path,
     force_overwrite: bool,
 ) -> Result<(), CommandError> {
-    if network::game_process_id()
-        .map_err(|_| CommandError::from(ToolkitError::Failed))?
-        .is_some()
-    {
-        return Err(CommandError::new(
-            "plugin_close_game_required",
-            "Close the game before deploying the proxy host, then restart it to load the host.",
-        ));
-    }
     let manual = state.proxy_game_directory();
     let destination = nte_dps_tool::platform::game_directory::toolkit_game_directory(
         manual.as_deref().map(std::path::Path::new),
@@ -732,7 +735,52 @@ fn deploy_proxy_host(
             )
         }
     })?;
-    nte_dps_tool::core::mod_market::deploy_proxy(runtime, &destination, force_overwrite)
+    let signed_source = shared_proxy_evidence_available(&root.join("game"));
+    let shared = verify_existing_shared_proxy(&destination);
+    let unverified = || {
+        CommandError::new(
+            "plugin_shared_proxy_unverified",
+            "Existing shared components could not be verified, or an update is unfinished. No files were changed.",
+        )
+    };
+    if state.proxy_game_directory() != manual {
+        return Err(directory_error());
+    }
+    match shared {
+        Ok(true)
+            if !signed_source
+                || !signed_shared_proxy_input_differs(&root.join("game"), &destination) =>
+        {
+            return Ok(());
+        }
+        Err(_) if !signed_source => return Err(unverified()),
+        _ => {}
+    }
+    if network::game_process_id()
+        .map_err(|_| CommandError::from(ToolkitError::Failed))?
+        .is_some()
+    {
+        return Err(CommandError::new(
+            "plugin_close_game_required",
+            "Close the game before deploying the proxy host, then restart it to load the host.",
+        ));
+    }
+    if signed_source {
+        // The signed deployer validates the prospective directory. Unchanged DLLs
+        // can already be in the game directory rather than the local market cache.
+        let runtime = root.join("game");
+        if runtime.join("dwmapi.dll").exists() {
+            return Err(CommandError::from(ToolkitError::Unsupported));
+        }
+        return deploy_signed_shared_proxy(&runtime, &destination, || {
+            state.proxy_game_directory() == manual
+                && network::game_process_id().is_ok_and(|pid| pid.is_none())
+        })
+        .map(|_| ())
+        .map_err(|_| unverified());
+    }
+    let runtime = runtime_directory(root, ModStudioLoadingMethod::Proxy)?;
+    nte_dps_tool::core::mod_market::deploy_proxy(&runtime, &destination, force_overwrite)
         .map_err(CommandError::from_mod_market)
 }
 
