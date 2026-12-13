@@ -45,3 +45,6 @@ __pycache__/
 
 # Local Codex verification artifacts
 /.codex-transaction/
+
+# Local IDE workspace
+/.idea/

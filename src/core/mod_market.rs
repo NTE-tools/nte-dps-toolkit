@@ -18,11 +18,9 @@ mod shared_release;
 use shared_layout::{
     has_shared_sidecar, is_shared_plugin, pending_component_switch, reparse_point,
 };
-use shared_release::{SIGNATURE_BYTES, SharedOfferWire};
-use shared_release::{SharedOffer, SharedRelease};
 pub use shared_release::{
-    deploy_signed_shared_proxy, shared_proxy_evidence_available, signed_shared_proxy_input_differs,
-    verify_existing_shared_proxy, write_received_component_manifest,
+    deploy_signed_shared_proxy, shared_proxy_evidence_available, verify_existing_shared_proxy,
+    install_market_component,
 };
 
 fn validate_mod_id(id: &str) -> Result<(), ()> {
@@ -46,7 +44,6 @@ pub const MOD_MARKET_PACKAGE_URL_PREFIX: &str = "https://dps.o-na-ni.com/mods/v3
 pub const MAX_MOD_MARKET_CATALOG_BYTES: usize = 128 * 1024;
 pub const MAX_MOD_MARKET_ITEMS: usize = 64;
 pub const MAX_MOD_MARKET_VERSION_BYTES: usize = 128;
-const MAX_SHARED_APPROVAL_PAYLOAD_BYTES: usize = 64 * 1024;
 const MOD_MARKET_KEY_ID: &str = "official-2026-07";
 const MOD_MARKET_PUBLIC_KEY: [u8; 32] = [
     0xb6, 0x6d, 0x57, 0xe5, 0x5f, 0x79, 0x1a, 0x3e, 0x5d, 0xbd, 0x20, 0x40, 0x6f, 0x15, 0x0c, 0xd1,
@@ -57,25 +54,6 @@ const MOD_MARKET_PUBLIC_KEY: [u8; 32] = [
 pub struct ModMarketCatalog {
     pub published_at: String,
     pub mods: Vec<ModMarketItem>,
-    shared_bundle: SharedOffer,
-    shared_compatibility_approval: Option<SharedApprovalCopy>,
-    shared_components: Option<SharedApprovalCopy>,
-}
-
-impl ModMarketCatalog {
-    fn offered_shared_release(&self) -> Option<&SharedRelease> {
-        match &self.shared_bundle {
-            SharedOffer::Accepted(offer) => Some(offer),
-            _ => None,
-        }
-    }
-
-    /// Opaque copies from the verified market envelope, not Calc publisher approval.
-    /// The receiving reviewer still verifies the detached signature and all bindings.
-    fn shared_approval_review_bytes(&self) -> Option<(&[u8], &[u8])> {
-        let approval = self.shared_compatibility_approval.as_ref()?;
-        Some((approval.payload.as_bytes(), &approval.signature))
-    }
 }
 
 /// The signed catalog selects a fixed destination, never an arbitrary local path.
@@ -202,84 +180,6 @@ struct CatalogPayload {
     schema: u32,
     published_at: String,
     mods: Vec<CatalogItem>,
-    #[serde(default)]
-    shared_bundle: Option<SharedOfferWire>,
-    #[serde(default)]
-    shared_compatibility_approval: Option<SharedApprovalWire>,
-    #[serde(default)]
-    shared_components: Option<ComponentProofWire>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum SharedApprovalWire {
-    Candidate(SharedApprovalFields),
-    Malformed(serde::de::IgnoredAny),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SharedApprovalFields {
-    archive_sha256: String,
-    payload: String,
-    signature: String,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ComponentProofWire {
-    Candidate(ComponentProofFields),
-    Malformed(serde::de::IgnoredAny),
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ComponentProofFields {
-    payload: String,
-    signature: String,
-}
-
-impl ComponentProofWire {
-    fn into_proof(self) -> Option<SharedApprovalCopy> {
-        let Self::Candidate(fields) = self else {
-            return None;
-        };
-        if !matches!(fields.payload.len(), 1..=MAX_SHARED_APPROVAL_PAYLOAD_BYTES)
-            || fields.signature.len() != SIGNATURE_BYTES as usize / 3 * 4
-        {
-            return None;
-        }
-        let signature = BASE64.decode(fields.signature).ok()?;
-        (signature.len() == SIGNATURE_BYTES as usize).then(|| SharedApprovalCopy {
-            payload: fields.payload,
-            signature: signature.into_boxed_slice(),
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SharedApprovalCopy {
-    payload: String,
-    signature: Box<[u8]>,
-}
-
-impl SharedApprovalWire {
-    fn for_verified_offer(self, offer: &SharedOffer) -> Option<SharedApprovalCopy> {
-        let (Self::Candidate(fields), SharedOffer::Accepted(release)) = (self, offer) else {
-            return None;
-        };
-        if Some(fields.archive_sha256) != release.archive_id()
-            || !matches!(fields.payload.len(), 1..=MAX_SHARED_APPROVAL_PAYLOAD_BYTES)
-            || fields.signature.len() != (SIGNATURE_BYTES as usize).div_ceil(3) * 4
-        {
-            return None;
-        }
-        let signature = BASE64.decode(fields.signature).ok()?;
-        (signature.len() == SIGNATURE_BYTES as usize).then(|| SharedApprovalCopy {
-            payload: fields.payload,
-            signature: signature.into_boxed_slice(),
-        })
-    }
 }
 
 #[derive(Deserialize)]
@@ -424,31 +324,9 @@ fn parse_authenticated_catalog_payload(payload: &str) -> Result<ModMarketCatalog
             package_sha256,
         });
     }
-    let version_supported = payload.schema == MOD_MARKET_SCHEMA_VERSION;
-    let (shared_bundle, shared_compatibility_approval, shared_components) =
-        if let Some(wire) = payload.shared_components {
-            let proof = if version_supported
-                && payload.shared_bundle.is_none()
-                && payload.shared_compatibility_approval.is_none()
-            {
-                wire.into_proof()
-            } else {
-                None
-            };
-            (SharedOffer::NotOffered, None, proof)
-        } else {
-            let offer = SharedOffer::from_verified(payload.shared_bundle, version_supported);
-            let approval = payload
-                .shared_compatibility_approval
-                .and_then(|proof| proof.for_verified_offer(&offer));
-            (offer, approval, None)
-        };
     Ok(ModMarketCatalog {
         published_at: payload.published_at,
         mods,
-        shared_bundle,
-        shared_compatibility_approval,
-        shared_components,
     })
 }
 
@@ -707,8 +585,11 @@ pub fn uninstall_proxy(runtime: &Path, destination: &Path) -> Result<(), ModMark
     if pending_component_switch(&destination, true).map_err(|_| proxy_io())? {
         return Err(proxy_conflict());
     }
-    require_legacy_proxy_layout(&destination)?;
     let receipt = read_proxy_receipt(&destination)?;
+    if shared_release::remove_shared_files(&destination, receipt.as_ref())? {
+        return Ok(());
+    }
+    require_legacy_proxy_layout(&destination)?;
     let has_receipt = receipt.is_some();
     let receipt = if let Some(receipt) = receipt {
         receipt
@@ -1096,19 +977,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_or_rejected_shared_offer_does_not_remove_ordinary_items() {
+    fn ordinary_items_do_not_require_a_shared_manifest() {
         let (item, _) = component_fixture(ComponentKind::Plugin);
-        for shared_bundle in [SharedOffer::NotOffered, SharedOffer::Rejected] {
-            let catalog = ModMarketCatalog {
-                published_at: "fixture".to_owned(),
-                mods: vec![item.clone()],
-                shared_bundle,
-                shared_compatibility_approval: None,
-                shared_components: None,
-            };
-            assert!(catalog.offered_shared_release().is_none());
-            assert_eq!(find_mod_market_item(&catalog, &item.id).unwrap(), &item);
-        }
+        let catalog = ModMarketCatalog {
+            published_at: "fixture".to_owned(),
+            mods: vec![item.clone()],
+        };
+        assert_eq!(find_mod_market_item(&catalog, &item.id).unwrap(), &item);
     }
 
     fn component_fixture(kind: ComponentKind) -> (ModMarketItem, Vec<u8>) {
@@ -1306,7 +1181,7 @@ mod tests {
             fs::write(&sidecar, b"untrusted fixture").unwrap();
             assert!(!game.join("plugins/NTE_PluginCombat.dll.sig").exists());
 
-            let reuse = verify_existing_shared_proxy(&game);
+            let reuse = verify_existing_shared_proxy(&game, &runtime);
             let deploy = deploy_proxy(&runtime, &game, true);
             let uninstall = uninstall_proxy(&runtime, &game);
             observed.push((

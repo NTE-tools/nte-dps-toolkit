@@ -6,7 +6,7 @@ use crate::{
 use nte_dps_tool::{
     core::mod_market::{
         deploy_signed_shared_proxy, shared_proxy_evidence_available,
-        signed_shared_proxy_input_differs, verify_existing_shared_proxy,
+        verify_existing_shared_proxy,
     },
     core::toolkit::{
         CombatStatus, DataMode, classify_loader_receipt, command_id, read_loader_receipt,
@@ -735,8 +735,8 @@ fn prepare_proxy_host(
             )
         }
     })?;
-    let signed_source = shared_proxy_evidence_available(&root.join("game"));
-    let shared = verify_existing_shared_proxy(&destination);
+    let has_local_manifest = shared_proxy_evidence_available(&root.join("game"));
+    let shared = verify_existing_shared_proxy(&destination, &root.join("game"));
     let unverified = || {
         CommandError::new(
             "plugin_shared_proxy_unverified",
@@ -747,13 +747,8 @@ fn prepare_proxy_host(
         return Err(directory_error());
     }
     match shared {
-        Ok(true)
-            if !signed_source
-                || !signed_shared_proxy_input_differs(&root.join("game"), &destination) =>
-        {
-            return Ok(());
-        }
-        Err(_) if !signed_source => return Err(unverified()),
+        Ok(true) => return Ok(()),
+        Err(_) if !has_local_manifest => return Err(unverified()),
         _ => {}
     }
     if network::game_process_id()
@@ -765,8 +760,8 @@ fn prepare_proxy_host(
             "Close the game before deploying the proxy host, then restart it to load the host.",
         ));
     }
-    if signed_source {
-        // The signed deployer validates the prospective directory. Unchanged DLLs
+    if has_local_manifest {
+        // The shared deployer validates the prospective directory. Unchanged DLLs
         // can already be in the game directory rather than the local market cache.
         let runtime = root.join("game");
         if runtime.join("dwmapi.dll").exists() {

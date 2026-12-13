@@ -156,6 +156,18 @@ pub fn run() {
                 app.handle().clone(),
                 state.inner().clone(),
             );
+            #[cfg(windows)]
+            {
+                use nte_dps_tool::core::toolkit::{DataMode, hud_presence::HudPresence};
+                let state = state.inner().clone();
+                match HudPresence::start(move || state.data_mode() == DataMode::Plugin) {
+                    Ok(runtime) => {
+                        let managed = app.manage(runtime);
+                        debug_assert!(managed, "Toolkit HUD presence is managed once");
+                    }
+                    Err(error) => log::warn!("Toolkit HUD presence unavailable: {error}"),
+                }
+            }
             let history_runtime = history_runtime::HistoryRuntime::start(state.inner().clone());
             let managed = app.manage(history_runtime);
             debug_assert!(managed, "History runtime is managed once");
@@ -332,6 +344,14 @@ pub fn run() {
         .expect("Tauri application runtime failed")
         .run(|app, event| {
             if matches!(event, tauri::RunEvent::Exit) {
+                #[cfg(windows)]
+                if let Some(runtime) =
+                    app.try_state::<nte_dps_tool::core::toolkit::hud_presence::HudPresence>()
+                {
+                    if !runtime.shutdown() {
+                        log::warn!("Toolkit HUD presence worker stopped unexpectedly");
+                    }
+                }
                 if app.state::<AppState>().shutdown_streams().is_err() {
                     log::warn!("Stream registry reset during application shutdown");
                 }

@@ -22,7 +22,11 @@ import type { PluginPanel } from "@/lib/tauri/generated/PluginPanel";
 import { toolkitClient } from "@/lib/tauri/toolkit-client";
 import { HostControls } from "./host-controls";
 import { PluginControls } from "./plugin-controls";
-import { usePluginFormCatalog, pluginFormTitle } from "./plugin-form-catalog";
+import {
+  usePluginFormCatalog,
+  pluginControlPages,
+  pluginFormTitle,
+} from "./plugin-form-catalog";
 import { PLUGIN_STATE } from "./release-control-groups";
 import { useModMarket } from "./use-mod-market";
 import { hasModMarketUpdate } from "./mod-market-model";
@@ -111,13 +115,16 @@ export function ModStudioWorkspace() {
       if (alive.current) setPending(false);
     }
   };
-  const selectedPlugin = panel?.plugins.find(
-    (plugin) => plugin.file === selectedPage,
+  const pages = pluginControlPages(
+    panel?.plugins ?? [],
+    panel?.capabilities.includes(12) ? identity : null,
+    entries,
   );
+  const selectedPlugin = pages.find((plugin) => plugin.file === selectedPage);
   const activePage = selectedPlugin?.file ?? "host";
   const selectPage = (page: string) => {
     setSelectedPage(page);
-    const provider = panel?.plugins.find((plugin) => plugin.file === page);
+    const provider = pages.find((plugin) => plugin.file === page);
     if (identity && provider?.state === "loaded" && provider.serviceOwner)
       void loadForm(provider.file, identity, provider.serviceOwner, true);
     setError(null);
@@ -208,7 +215,7 @@ export function ModStudioWorkspace() {
               {t("Connection settings")}
             </Button>
             <div className="contents">
-              {panel.plugins.map((plugin) => {
+              {pages.map((plugin) => {
                 return (
                   <button
                     type="button"

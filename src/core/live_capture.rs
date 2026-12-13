@@ -680,12 +680,31 @@ impl LiveCaptureService {
 
     #[cfg(feature = "desktop")]
     pub fn request_plugin_start(&self, pid: u32) -> Result<(), CoreError> {
+        // Reserve before start_replay replaces the current report or starts a producer.
+        let reservation = crate::platform::capture_pipe::reserve_battle(pid)
+            .map_err(|e| CoreError::new(CoreErrorCode::SystemProbeFailed, e.to_string()))?
+            .ok_or_else(|| {
+                let code = if matches!(
+                    self.status().phase,
+                    LiveCapturePhase::Starting
+                        | LiveCapturePhase::Running
+                        | LiveCapturePhase::Stopping
+                ) {
+                    CoreErrorCode::CaptureAlreadyRunning
+                } else {
+                    CoreErrorCode::NativeBattleInUse
+                };
+                CoreError::new(code, "native battle capture already reserved")
+            })?;
         let router = self.0.equipment_rpc.clone();
         let catalog = Arc::clone(&self.0.resources.ability_catalog);
         self.start_replay(CaptureQualitySource::Plugin, move |sender, stop| {
             thread::Builder::new()
                 .name("nte-plugin-session".into())
-                .spawn(move || super::toolkit::run(pid, sender, stop, router, catalog))
+                .spawn(move || {
+                    let _reservation = reservation;
+                    super::toolkit::run(pid, sender, stop, router, catalog);
+                })
         })
     }
 

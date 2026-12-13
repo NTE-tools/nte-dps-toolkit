@@ -4,6 +4,7 @@ import {
   toCommandError,
   type CommandError,
 } from "@/lib/tauri/command-error";
+import type { Plugin } from "@/lib/tauri/generated/Plugin";
 import type { PluginFormSnapshot } from "@/lib/tauri/generated/PluginFormSnapshot";
 import { t } from "@/lib/i18n";
 
@@ -71,6 +72,24 @@ export const usePluginFormCatalog = create<{
     }
   },
 }));
+
+export function pluginControlPages(
+  plugins: Plugin[],
+  identity: string | null,
+  entries: Record<string, Entry>,
+) {
+  if (!identity) return plugins;
+  return plugins.filter(({ file, state, serviceOwner }) => {
+    const entry = entries[file];
+    // Unsupported belongs to this provider, not to the DLL name across sessions.
+    return !(
+      state === "loaded" &&
+      serviceOwner &&
+      entry?.key === JSON.stringify([identity, serviceOwner]) &&
+      entry.error?.code === "plugin_unsupported"
+    );
+  });
+}
 
 export function pluginFormTitle(
   snapshot: PluginFormSnapshot | null | undefined,

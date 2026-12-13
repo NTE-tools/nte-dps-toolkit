@@ -9,7 +9,7 @@ use crate::{
 use nte_dps_tool::{
     core::mod_market::{
         MAX_MOD_MARKET_CATALOG_BYTES, MOD_MARKET_CATALOG_URL, find_mod_market_item,
-        mod_market_package_is_current, parse_mod_market_catalog, verify_mod_market_package,
+        mod_market_package_is_current, parse_mod_market_catalog,
     },
     platform::update_http,
 };
@@ -60,8 +60,6 @@ pub(crate) async fn install_mod_market_item(
         let item = find_mod_market_item(&catalog, &id).map_err(CommandError::from_mod_market)?;
         let bytes = update_http::get_bytes(&item.package_url, item.package_size as usize)
             .map_err(|_| CommandError::mod_market_download_failed())?;
-        let verified =
-            verify_mod_market_package(item, &bytes).map_err(CommandError::from_mod_market)?;
         let _permit = state.reserve_plugin_control()?;
         if matches!(
             state.capture_phase(),
@@ -73,9 +71,7 @@ pub(crate) async fn install_mod_market_item(
                 nte_dps_tool::platform::toolkit::ToolkitError::Busy,
             ));
         }
-        nte_dps_tool::core::mod_market::install_component(&directory, item, &verified)
-            .map_err(CommandError::from_mod_market)?;
-        nte_dps_tool::core::mod_market::write_received_component_manifest(&directory, &raw, item)
+        nte_dps_tool::core::mod_market::install_market_component(&directory, &raw, item, &bytes)
             .map_err(CommandError::from_mod_market)?;
         Ok(true)
     })

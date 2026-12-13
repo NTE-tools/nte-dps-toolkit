@@ -151,6 +151,8 @@ NTE DPS Toolkit 是面向 **Neverness to Everness（异环）** 的 Windows 桌�
 
 ## 从源码构建
 
+更新市场中的共用 DLL 时，按[组件版本及发布规则](docs/shared-components.md#v6-组件版本)维护清单；市场下载包仍沿用原编号。
+
 普通用户无需安装开发环境。开发者需要：
 
 - Windows x64、Visual Studio 2022 Build Tools 的 C++ 桌面开发组件及 Windows SDK；

@@ -257,6 +257,33 @@ fn overlapped_read_exact(
     Ok(operation.buffer)
 }
 
+/// A presence handle, not a thread-owned mutex. Only native battle recording
+/// participates; a HUD, inventory query or idle application never takes it.
+#[cfg(feature = "desktop")]
+pub(crate) fn reserve_battle(pid: u32) -> io::Result<Option<std::os::windows::io::OwnedHandle>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle as Reservation};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError},
+        System::Threading::{CreateMutexExW, SYNCHRONIZATION_SYNCHRONIZE},
+    };
+
+    let name: Vec<u16> = format!("Local\\NTE.BattleCapture.v1.{pid}\0")
+        .encode_utf16()
+        .collect();
+    // SAFETY: terminated name, no inherited handle, no thread ownership.
+    // Read the creation result before calling any other Win32 function.
+    unsafe {
+        SetLastError(0);
+        let raw = CreateMutexExW(ptr::null(), name.as_ptr(), 0, SYNCHRONIZATION_SYNCHRONIZE);
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+        let handle = Reservation::from_raw_handle(raw);
+        Ok((!existing).then_some(handle))
+    }
+}
+
 pub struct CapturePipe {
     handle: HANDLE,
 }

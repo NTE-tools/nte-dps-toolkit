@@ -408,8 +408,17 @@ impl ToolkitClient {
         text: &str,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, ToolkitError> {
-        self.call_request(command, argument, text, (0, 0), cancelled)
+        self.call_request(command, argument, text, (0, 0), Duration::from_secs(5), cancelled)
     }
+
+    pub(crate) fn hud_presence(&self, owner: &str, online: bool) -> Result<(), ToolkitError> {
+        const HUD_PRESENCE: u32 = 133;
+        self.call_request(
+            HUD_PRESENCE, u32::from(online), owner, (0, 0), Duration::from_millis(250), &|| false,
+        )?;
+        Ok(())
+    }
+
     pub fn call_owned(
         &self,
         session: &str,
@@ -424,6 +433,7 @@ impl ToolkitClient {
             command,
             &format!("{session}\n{text}"),
             (owner, argument),
+            Duration::from_secs(5),
             cancelled,
         )
     }
@@ -433,12 +443,13 @@ impl ToolkitClient {
         argument: u32,
         text: &str,
         envelope: (u64, u32),
+        timeout: Duration,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, ToolkitError> {
         if text.len() >= 512 || text.contains('\0') {
             return Err(ToolkitError::InvalidProtocol);
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + timeout;
         let _client = self.client.lock(deadline)?;
         let first = self.exchange(
             command,
