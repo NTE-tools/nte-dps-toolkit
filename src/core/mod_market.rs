@@ -13,6 +13,16 @@ use std::{
     path::Path,
 };
 
+mod shared_layout;
+mod shared_release;
+use shared_layout::{
+    has_shared_sidecar, is_shared_plugin, pending_component_switch, reparse_point,
+};
+pub use shared_release::{
+    deploy_signed_shared_proxy, install_market_component, needs_shared_catalog_refresh,
+    shared_proxy_evidence_available, verify_existing_shared_proxy,
+};
+
 fn validate_mod_id(id: &str) -> Result<(), ()> {
     if id.is_empty()
         || id.len() > 31
@@ -226,9 +236,13 @@ pub fn parse_mod_market_catalog(bytes: &[u8]) -> Result<ModMarketCatalog, ModMar
             )
         })?;
     verify_catalog_signature(envelope.payload.as_bytes(), &signature.signature)?;
+    parse_authenticated_catalog_payload(&envelope.payload)
+}
 
-    let payload: CatalogPayload = serde_json::from_str(&envelope.payload)
-        .map_err(|_| invalid_catalog("catalog payload is invalid"))?;
+// Called only after verifying the original envelope with the pinned market key.
+fn parse_authenticated_catalog_payload(payload: &str) -> Result<ModMarketCatalog, ModMarketError> {
+    let payload: CatalogPayload =
+        serde_json::from_str(payload).map_err(|_| invalid_catalog("catalog payload is invalid"))?;
     if !matches!(payload.schema, 5 | MOD_MARKET_SCHEMA_VERSION)
         || payload.published_at.is_empty()
         || payload.published_at.len() > 64
@@ -445,6 +459,11 @@ pub fn install_component(
 ) -> Result<(), ModMarketError> {
     let target = directory.join(item.component.relative_path(&item.id)?);
     let verified = verify_mod_market_package(item, bytes)?;
+    if item.component == ComponentKind::Host
+        || (item.component == ComponentKind::Plugin && is_shared_plugin(&item.id))
+    {
+        require_legacy_proxy_layout(&directory.join("game"))?;
+    }
     crate::storage::io_util::atomic_write_file(&target, |writer| {
         writer.write_all(&verified).map_err(|e| e.to_string())
     })
@@ -458,6 +477,18 @@ pub fn install_component(
 
 const PROXY_RECEIPT: &str = ".nte-proxy.json";
 const MAX_PROXY_RECEIPT_BYTES: u64 = 16 * 1024;
+
+fn require_legacy_proxy_layout(runtime: &Path) -> Result<(), ModMarketError> {
+    if shared_release::manifest_present(runtime)? {
+        return Err(proxy_conflict());
+    }
+    if has_shared_sidecar(runtime).map_err(|_| proxy_io())? {
+        // Presence is a reason to preserve, not proof of a trusted bundle.
+        // The legacy installer cannot validate or replace the pair together.
+        return Err(proxy_conflict());
+    }
+    Ok(())
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -478,7 +509,7 @@ fn read_proxy_receipt(destination: &Path) -> Result<Option<ProxyReceipt>, ModMar
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         result => result.map_err(|_| proxy_io())?,
     };
-    if !meta.is_file() || meta.file_type().is_symlink() {
+    if !meta.is_file() || reparse_point(&meta) {
         return Err(ModMarketError::new(
             ModMarketErrorCode::ProxyReceiptNotAFile,
             "proxy receipt is not a regular file",
@@ -554,7 +585,17 @@ pub fn uninstall_proxy(runtime: &Path, destination: &Path) -> Result<(), ModMark
         return Err(proxy_conflict());
     }
     let _lock = lock_proxy_directory(&destination)?;
+    if pending_component_switch(&destination, true).map_err(|_| proxy_io())? {
+        return Err(proxy_conflict());
+    }
     let receipt = read_proxy_receipt(&destination)?;
+    let shared = shared_release::manifest_present(&destination)?;
+    if shared {
+        // A shared record proves identity, not who is allowed to uninstall it.
+        shared_release::check_removal(&destination, receipt.as_ref().ok_or_else(proxy_conflict)?)?;
+    } else {
+        require_legacy_proxy_layout(&destination)?;
+    }
     let has_receipt = receipt.is_some();
     let receipt = if let Some(receipt) = receipt {
         receipt
@@ -584,7 +625,7 @@ pub fn uninstall_proxy(runtime: &Path, destination: &Path) -> Result<(), ModMark
         .any(|f| f.path.to_ascii_lowercase().starts_with("plugins/"))
     {
         match std::fs::symlink_metadata(destination.join("plugins")) {
-            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            Ok(m) if m.is_dir() && !reparse_point(&m) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Err(proxy_conflict()),
         }
@@ -610,6 +651,9 @@ pub fn uninstall_proxy(runtime: &Path, destination: &Path) -> Result<(), ModMark
     for path in paths {
         std::fs::remove_file(path).map_err(|_| proxy_io())?;
     }
+    if shared {
+        std::fs::remove_file(destination.join(shared_release::MANIFEST)).map_err(|_| proxy_io())?;
+    }
     if has_receipt {
         std::fs::remove_file(destination.join(PROXY_RECEIPT)).map_err(|_| proxy_io())?;
     }
@@ -627,6 +671,11 @@ pub fn deploy_proxy(
         return Err(invalid_catalog("game executable unavailable"));
     }
     let _lock = lock_proxy_directory(&destination)?;
+    if pending_component_switch(&destination, true).map_err(|_| proxy_io())? {
+        return Err(proxy_conflict());
+    }
+    require_legacy_proxy_layout(runtime)?;
+    require_legacy_proxy_layout(&destination)?;
     let files = proxy_package_files(runtime)?;
     let mut receipt = read_proxy_receipt(&destination)?.unwrap_or(ProxyReceipt {
         schema: 1,
@@ -634,7 +683,7 @@ pub fn deploy_proxy(
     });
     // The shared plugins directory also contains user settings and other plugins.
     match std::fs::symlink_metadata(destination.join("plugins")) {
-        Ok(meta) if !meta.is_dir() || meta.file_type().is_symlink() => return Err(proxy_io()),
+        Ok(meta) if !meta.is_dir() || reparse_point(&meta) => return Err(proxy_io()),
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(proxy_io()),
         _ => {}
     }
@@ -682,7 +731,16 @@ pub fn deploy_proxy(
     if pending.is_empty() && !receipt_changed {
         return Ok(());
     }
-    let receipt_bytes = serde_json::to_vec(&receipt).map_err(|_| proxy_io())?;
+    let receipt_bytes = encode_receipt(&receipt)?;
+    publish_proxy_files(
+        &destination,
+        &pending,
+        receipt_changed.then_some(receipt_bytes),
+    )
+}
+
+fn encode_receipt(receipt: &ProxyReceipt) -> Result<Vec<u8>, ModMarketError> {
+    let receipt_bytes = serde_json::to_vec(receipt).map_err(|_| proxy_io())?;
     if receipt.files.len() > MAX_MOD_MARKET_ITEMS + 1
         || receipt_bytes.len() as u64 > MAX_PROXY_RECEIPT_BYTES
     {
@@ -691,11 +749,7 @@ pub fn deploy_proxy(
             "proxy receipt exceeds size limit",
         ));
     }
-    publish_proxy_files(
-        &destination,
-        &pending,
-        receipt_changed.then_some(receipt_bytes),
-    )
+    Ok(receipt_bytes)
 }
 
 struct ProxyDeploymentFile {
@@ -736,6 +790,14 @@ fn publish_proxy_files(
         .as_nanos();
     let staging = destination.join(format!(".nte-stage-{}-{stamp}", std::process::id()));
     fs::create_dir(&staging).map_err(|_| proxy_io())?;
+    let switch = destination.join(shared_layout::TOOLKIT_SWITCH_INTENT);
+    let shared = files
+        .iter()
+        .any(|f| f.target == destination.join(shared_release::MANIFEST));
+    if shared && fs::File::create_new(&switch).is_err() {
+        fs::remove_dir(&staging).map_err(|_| proxy_io())?;
+        return Err(proxy_conflict());
+    }
     let mut published = 0;
     let result = (|| {
         for (index, file) in files.iter().enumerate() {
@@ -764,6 +826,9 @@ fn publish_proxy_files(
             return Err(proxy_io()); // Keep remaining originals for recovery.
         }
     }
+    if shared {
+        fs::remove_file(switch).map_err(|_| proxy_io())?;
+    }
     fs::remove_dir_all(staging).map_err(|_| proxy_io())?;
     result
 }
@@ -780,13 +845,29 @@ fn write_proxy_file(
 }
 
 fn lock_proxy_directory(destination: &Path) -> Result<std::fs::File, ModMarketError> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(destination.join(".nte-proxy.lock"))
-        .map_err(|_| proxy_io())?;
+    let path = destination.join(".nte-proxy.lock");
+    match std::fs::symlink_metadata(&path) {
+        Ok(info) if !info.is_file() || reparse_point(&info) => return Err(proxy_io()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(proxy_io()),
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        open.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = open.open(path).map_err(|_| proxy_io())?;
+    let info = file.metadata().map_err(|_| proxy_io())?;
+    if !info.is_file() || reparse_point(&info) {
+        return Err(proxy_io());
+    }
     file.try_lock().map_err(|_| proxy_io())?;
     // Keep the lock file in place so concurrent processes always lock the same file.
     Ok(file)
@@ -920,7 +1001,17 @@ fn invalid_catalog(detail: &'static str) -> ModMarketError {
 mod tests {
     use super::*;
 
-    fn component_fixture(kind: ComponentKind) -> (ModMarketItem, Vec<u8>) {
+    #[test]
+    fn ordinary_items_do_not_require_a_shared_manifest() {
+        let (item, _) = component_fixture(ComponentKind::Plugin);
+        let catalog = ModMarketCatalog {
+            published_at: "fixture".to_owned(),
+            mods: vec![item.clone()],
+        };
+        assert_eq!(find_mod_market_item(&catalog, &item.id).unwrap(), &item);
+    }
+
+    pub(super) fn component_fixture(kind: ComponentKind) -> (ModMarketItem, Vec<u8>) {
         let mut bytes = vec![0u8; 192];
         bytes[..2].copy_from_slice(b"MZ");
         bytes[60..64].copy_from_slice(&64u32.to_le_bytes());
@@ -966,7 +1057,7 @@ mod tests {
         };
         (item, bytes)
     }
-    fn temporary_directory(name: &str) -> std::path::PathBuf {
+    pub(super) fn temporary_directory(name: &str) -> std::path::PathBuf {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1019,6 +1110,132 @@ mod tests {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn legacy_market_preserves_a_possible_shared_pair_without_trusting_it() {
+        let root = temporary_directory("shared-layout");
+        let package = root.join("package");
+        let runtime = package.join("game");
+        let game = root.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("HTGame.exe"), []).unwrap();
+        let (host_item, host) = component_fixture(ComponentKind::Host);
+        let (plugin_item, plugin) = component_fixture(ComponentKind::Plugin);
+        install_component(&package, &host_item, &host).unwrap();
+        install_component(&package, &plugin_item, &plugin).unwrap();
+
+        // Unrelated sidecars never turn a legacy installation into a shared one.
+        std::fs::write(runtime.join("plugins/another.dll.sig"), b"unrelated").unwrap();
+        deploy_proxy(&runtime, &game, false).unwrap();
+        let original_receipt = std::fs::read(game.join(PROXY_RECEIPT)).unwrap();
+
+        let sidecar = "plugins/NTE_PluginCombat.dll.sig";
+        std::fs::write(runtime.join(sidecar), b"invalid signature").unwrap();
+        for result in [
+            install_component(&package, &plugin_item, &plugin),
+            install_component(&package, &host_item, &host),
+            deploy_proxy(&runtime, &game, true),
+        ] {
+            assert_eq!(
+                result.unwrap_err().code,
+                ModMarketErrorCode::DeploymentConflict
+            );
+        }
+        std::fs::rename(runtime.join(sidecar), game.join(sidecar)).unwrap();
+        for result in [
+            deploy_proxy(&runtime, &game, true),
+            uninstall_proxy(&runtime, &game),
+        ] {
+            assert_eq!(
+                result.unwrap_err().code,
+                ModMarketErrorCode::DeploymentConflict
+            );
+        }
+        assert_eq!(std::fs::read(game.join("d3d12.dll")).unwrap(), host);
+        assert_eq!(
+            std::fs::read(game.join("plugins/nte_plugincombat.dll")).unwrap(),
+            plugin
+        );
+        assert_eq!(
+            std::fs::read(game.join(sidecar)).unwrap(),
+            b"invalid signature"
+        );
+        assert_eq!(
+            std::fs::read(game.join(PROXY_RECEIPT)).unwrap(),
+            original_receipt
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs an NTFS scratch directory where fsutil can enable case-sensitive names"]
+    fn case_sensitive_names_never_send_shared_files_to_legacy_operations() {
+        use std::{fs, process::Command};
+
+        let root = temporary_directory("shared-layout-case");
+        let package = root.join("package");
+        let runtime = package.join("game");
+        let (item, host) = component_fixture(ComponentKind::Host);
+        install_component(&package, &item, &host).unwrap();
+        let mut observed = Vec::new();
+
+        let cases = [
+            ("Plugins", "NTE_PluginCombat.dll.sig"),
+            ("plugins", "nte_plugincombat.DLL.SIG"),
+        ];
+        for (index, (plugin_directory, signature_name)) in cases.into_iter().enumerate() {
+            let game = root.join(format!("fixture-{index}"));
+            let plugins = game.join(plugin_directory);
+            for directory in [&game, &plugins] {
+                fs::create_dir(directory).unwrap();
+                let result = Command::new("fsutil.exe")
+                    .args(["file", "setCaseSensitiveInfo"])
+                    .arg(directory)
+                    .arg("enable")
+                    .output()
+                    .unwrap();
+                assert!(
+                    result.status.success(),
+                    "scratch directory must be case-sensitive"
+                );
+            }
+            fs::write(game.join("HTGame.exe"), b"inert marker").unwrap();
+            fs::write(game.join("d3d12.dll"), &host).unwrap();
+            let sidecar = plugins.join(signature_name);
+            fs::write(&sidecar, b"untrusted fixture").unwrap();
+            assert!(!game.join("plugins/NTE_PluginCombat.dll.sig").exists());
+
+            let reuse = verify_existing_shared_proxy(&game, &runtime);
+            let deploy = deploy_proxy(&runtime, &game, true);
+            let uninstall = uninstall_proxy(&runtime, &game);
+            observed.push((
+                reuse,
+                deploy,
+                uninstall,
+                fs::read(game.join("d3d12.dll")).ok(),
+                fs::read(&sidecar).unwrap(),
+            ));
+        }
+        let scratch = fs::canonicalize(std::env::temp_dir()).unwrap();
+        assert_eq!(
+            fs::canonicalize(&root).unwrap().parent(),
+            Some(scratch.as_path())
+        );
+        fs::remove_dir_all(root).unwrap();
+
+        for (reuse, deploy, uninstall, observed_host, sidecar) in observed {
+            for code in [reuse.err(), deploy.err(), uninstall.err()] {
+                assert_eq!(
+                    code.map(|error| error.code),
+                    Some(ModMarketErrorCode::DeploymentConflict)
+                );
+            }
+            assert_eq!(observed_host.as_deref(), Some(host.as_slice()));
+            assert_eq!(sidecar, b"untrusted fixture");
+        }
+    }
+
     #[test]
     fn proxy_deployment_is_idempotent_and_preserves_unknown_files() {
         let root = temporary_directory("proxy");
@@ -1057,6 +1274,101 @@ mod tests {
                 .starts_with(".nte-stage")
         }));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn legacy_proxy_preserves_both_kinds_of_pending_switch() {
+        use std::fs;
+        let root = temporary_directory("pending-shared-proxy");
+        let package = root.join("package");
+        let game = root.join("game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("HTGame.exe"), []).unwrap();
+        let (item, host) = component_fixture(ComponentKind::Host);
+        install_component(&package, &item, &host).unwrap();
+        let runtime = package.join("game");
+        deploy_proxy(&runtime, &game, false).unwrap();
+        let backup = game.join(".NTE-DEPLOY-BACKUP-test");
+        fs::create_dir(&backup).unwrap();
+        for marker in [
+            backup.join("COLD-UPDATE.JSON"),
+            game.join(".nte-shared-switch"),
+        ] {
+            fs::write(&marker, b"torn journal").unwrap();
+            assert!(deploy_proxy(&runtime, &game, true).is_err());
+            assert!(uninstall_proxy(&runtime, &game).is_err());
+            assert_eq!(fs::read(game.join("d3d12.dll")).unwrap(), host);
+            assert_eq!(fs::read(&marker).unwrap(), b"torn journal");
+            fs::remove_file(marker).unwrap();
+        }
+        uninstall_proxy(&runtime, &game).unwrap();
+        assert!(!game.join("d3d12.dll").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "requires NTE_CALC_LEASE_WORKTREE and Python with the Calc dependencies"]
+    fn calc_and_toolkit_reject_each_others_live_directory_lease() {
+        use std::{fs, process::Command};
+        let calc = std::env::var_os("NTE_CALC_LEASE_WORKTREE").expect("Calc fixture checkout");
+        let python = std::env::var_os("NTE_CALC_LEASE_PYTHON").unwrap_or_else(|| "python".into());
+        let root = temporary_directory("calc-toolkit-lock");
+        fs::create_dir_all(&root).unwrap();
+        let script = r#"
+import subprocess
+import sys
+from pathlib import Path
+from src.integrations.components.native_update_intent import NativeDirectoryBusy, native_directory_lease
+root=Path(sys.argv[1])
+if sys.argv[2]=='blocked':
+    try:
+        with native_directory_lease(root):
+            sys.exit(11)
+    except NativeDirectoryBusy:
+        sys.exit(0)
+with native_directory_lease(root):
+    subprocess.run([sys.argv[3], '--exact', 'core::mod_market::tests::assert_live_calc_lock_blocks_toolkit_child', '--ignored'], check=True, timeout=15)
+"#;
+        let run = |mode| {
+            Command::new(&python)
+                .current_dir(&calc)
+                .arg("-c")
+                .arg(script)
+                .arg(&root)
+                .arg(mode)
+                .arg(std::env::current_exe().unwrap())
+                .env("NTE_CALC_LEASE_TEMP", &root)
+                .output()
+                .unwrap()
+        };
+        let lease = lock_proxy_directory(&root).unwrap();
+        let blocked = run("blocked");
+        assert!(
+            blocked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&blocked.stderr)
+        );
+        drop(lease);
+        let reverse = run("holds");
+        assert!(
+            reverse.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&reverse.stdout),
+            String::from_utf8_lossy(&reverse.stderr)
+        );
+        assert!(lock_proxy_directory(&root).is_ok());
+        assert_eq!(fs::read(root.join(".nte-proxy.lock")).unwrap(), b"");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "child of calc_and_toolkit_reject_each_others_live_directory_lease"]
+    fn assert_live_calc_lock_blocks_toolkit_child() {
+        let root = std::path::PathBuf::from(std::env::var_os("NTE_CALC_LEASE_TEMP").unwrap());
+        assert!(root.starts_with(std::env::temp_dir()));
+        assert!(lock_proxy_directory(&root).is_err());
     }
 
     #[test]

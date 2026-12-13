@@ -3,6 +3,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import re
 from pathlib import Path
 import struct
 
@@ -78,15 +79,104 @@ def read_component(path, kind):
     return data
 
 
+def component_payload(proof):
+    if not isinstance(proof, dict) or proof.keys() != {"payload"}:
+        raise ValueError("Invalid shared component proof")
+    if not isinstance(proof["payload"], str) or not 0 < len(proof["payload"].encode("utf-8")) <= 64 * 1024:
+        raise ValueError("Invalid shared component proof payload")
+    return json.loads(proof["payload"])
+
+
+def read_component_proof(path, candidates):
+    """Check records against published bytes; market signing remains on the release host."""
+    if not 0 < path.stat().st_size <= 80 * 1024:
+        raise ValueError("Shared component proof size is invalid")
+    proof = json.loads(path.read_bytes())
+    actual = {
+        source.removeprefix("game/"): {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+        for (_, _, source, *_), data in candidates if source.startswith("game/")
+    }
+    if isinstance(proof, dict) and isinstance(proof.get("payload"), str):
+        envelope = json.loads(proof["payload"])
+        if isinstance(envelope, dict) and envelope.get("schema") == 6:
+            if "shared_bundle" in envelope or "shared_compatibility_approval" in envelope:
+                raise ValueError("Conflicting shared component formats")
+            proof = envelope.get("shared_components")
+    if isinstance(proof, dict) and proof.keys() == {"components"}:
+        rows = proof["components"]
+        if not isinstance(rows, list) or len(rows) != 4:
+            raise ValueError("Expected four individual DLL records")
+        for record in rows:
+            row = component_payload(record)
+            if not isinstance(row, dict) or row.get("schema") != "nte.component/1":
+                raise ValueError("Invalid shared component schema")
+            if not isinstance(row.get("path"), str) or type(row.get("size")) is not int:
+                raise ValueError("Invalid component path or size")
+            caps = row.get("capture_capabilities")
+            if (set(row) != {"schema", "path", "size", "sha256", "version", "source_commit",
+                             "host_protocol", "plugin_contract", "capture_protocol_version", "capture_capabilities"}
+                    or not isinstance(row["source_commit"], str)
+                    or not re.fullmatch(r"[0-9a-f]{40}", row["source_commit"]) or row["source_commit"] == "0" * 40
+                    or any(type(row[k]) is not int or row[k] != v for k, v in (
+                        ("host_protocol", 1), ("plugin_contract", 6), ("capture_protocol_version", 1)))
+                    or not isinstance(caps, list) or not all(isinstance(c, str) and c for c in caps)
+                    or caps != sorted(set(caps))):
+                raise ValueError("Invalid component source, protocol or capabilities")
+            identity = actual.pop(row["path"], None)
+            if (not identity or not isinstance(row.get("version"), str) or not row["version"]
+                    or identity != {"size": row.get("size"), "sha256": row.get("sha256")}):
+                raise ValueError("Component record does not match the published DLL")
+            version_key(row["version"])
+        if actual:
+            raise ValueError("Missing shared component record")
+        return proof
+    raise ValueError("Expected four individual DLL records")
+
+
+def validate_minimums(minimums, proof):
+    if not proof or "components" not in proof or not isinstance(minimums, dict) or not minimums:
+        raise ValueError("Minimum versions require individual component records")
+    offered = {row["path"]: row["version"] for row in map(component_payload, proof["components"])}
+    for path, version in minimums.items():
+        if path not in offered or version_key(version) > version_key(offered[path]):
+            raise ValueError("No matching component meets the requested minimum")
+
+
+def version_key(value):
+    # SemVer precedence ignores build metadata; numeric prerelease parts compare numerically.
+    if not isinstance(value, str) or len(value) > 128 or not re.fullmatch(
+        r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", value
+    ):
+        raise ValueError("Invalid component version")
+    core, _, pre = value.partition("+")[0].partition("-")
+    parts = core.split(".")
+    if any(len(p) > 1 and p.startswith("0") and p.isdigit() for p in parts + pre.split(".")):
+        raise ValueError("Invalid numeric version segment")
+    numbers = tuple(map(int, parts))
+    if any(p >= 2**64 for p in numbers):
+        raise ValueError("Component version exceeds the client numeric range")
+    return numbers, not pre, tuple((0, int(p)) if p.isdigit() else (1, p) for p in pre.split("."))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--release-dir", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--source-commit", required=True)
+    parser.add_argument("--shared-component-proof", type=Path)
+    parser.add_argument("--shared-minimums", type=Path, help="Optional JSON map of required DLL versions")
     args = parser.parse_args()
     now = datetime.datetime.now(datetime.timezone.utc)
     # Read and validate the complete candidate set before creating the output.
     candidates = [(entry, read_component(args.release_dir / entry[2], entry[1])) for entry in COMPONENTS]
+    proof_path = args.shared_component_proof or args.release_dir / "game/.nte-shared-market.json"
+    if not proof_path.is_file():
+        raise ValueError("Missing UETools game/.nte-shared-market.json; rebuild the Toolkit release")
+    proof = read_component_proof(proof_path, candidates)
+    minimums = None
+    if args.shared_minimums:
+        minimums = json.loads(args.shared_minimums.read_bytes())
+        validate_minimums(minimums, proof)
     args.output.mkdir(parents=True, exist_ok=False)
     packages = args.output / "v3/packages"
     packages.mkdir(parents=True)
@@ -106,7 +196,11 @@ def main():
             "version": version, "author": "NTE", "capabilities": [],
             "artifact": {"url": BASE_URL + "packages/" + filename, "size": len(data), "sha256": sha},
         })
-    payload = encoded({"schema": 6, "published_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mods": items})
+    catalog = {"schema": 6, "published_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mods": items}
+    catalog["shared_components"] = proof
+    if minimums is not None:
+        catalog["shared_minimums"] = minimums
+    payload = encoded(catalog)
     (args.output / "payload.json").write_bytes(payload)
     release_id = hashlib.sha256(payload).hexdigest()
     manifest = {"releaseId": release_id, "sourceCommit": args.source_commit, "components": [

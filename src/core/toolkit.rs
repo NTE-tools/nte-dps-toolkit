@@ -34,6 +34,16 @@ pub mod command_id {
     pub const USER_CHARACTERS_BLOB: u32 = 303;
 }
 
+// 本地清单预检和实时握手使用同一组必需能力。
+pub(crate) const NATIVE_PUSH_REQUIRED_CAPABILITIES: &[&str] = &[
+    "combat.context.v1",
+    "combat.hit_attributes.v1",
+    "combat.clock.v1",
+    "combat.abyss.v2",
+    "combat.abyss.restart_scope.v1",
+    "combat.rounds.v1",
+];
+
 pub const MAX_LOADER_RECEIPT_BYTES: usize = 64 * 1024;
 
 pub fn valid_plugin_file(file: &str) -> bool {

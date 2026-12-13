@@ -1,5 +1,7 @@
 //! Connection-owned native hit push consumer. No complete report polling.
-use super::{Damage, MAX_UNIX_US, Participant, project_damage, wire_u64};
+use super::{
+    Damage, MAX_UNIX_US, NATIVE_PUSH_REQUIRED_CAPABILITIES, Participant, project_damage, wire_u64,
+};
 use crate::engine::model::plugin_snapshot::{
     HitSnapshotData, MAX_SESSION_SNAPSHOT_BYTES, MAX_SESSION_SNAPSHOTS, PluginHitSnapshot,
 };
@@ -932,16 +934,9 @@ pub(super) fn run(
             .as_array()
             .filter(|v| v.len() <= 128)
             .ok_or(ToolkitError::InvalidProtocol)?;
-        if ![
-            "combat.context.v1",
-            "combat.hit_attributes.v1",
-            "combat.clock.v1",
-            "combat.abyss.v2",
-            "combat.abyss.restart_scope.v1",
-            "combat.rounds.v1",
-        ]
-        .iter()
-        .all(|needed| capabilities.iter().any(|c| c.as_str() == Some(*needed)))
+        if !NATIVE_PUSH_REQUIRED_CAPABILITIES
+            .iter()
+            .all(|needed| capabilities.iter().any(|c| c.as_str() == Some(*needed)))
         {
             return Err(ToolkitError::Unsupported);
         }

@@ -1277,6 +1277,7 @@
   "Existing game files differ from the managed components. No existing files were replaced.": "游戏目录中已有文件与托管组件不同，已停止部署，未覆盖任何原有文件。",
   "Close the game before deploying the proxy host, then restart it to load the host.": "请先关闭游戏再部署代理宿主，部署完成后重启游戏加载。",
   "A unique game installation could not be confirmed. No files were changed.": "无法确认唯一的游戏安装目录，未修改任何文件。",
+  "Existing shared components could not be verified, or an update is unfinished. No files were changed.": "现有共用组件未通过核验，或上次更新尚未完成。未修改任何文件。",
   "Proxy deployment is ready. Restart the game, then check host status.": "代理部署已就绪。请重启游戏，然后确认宿主状态。",
   "Host connection confirmed.": "已确认宿主连接。",
   "Loading notes": "加载说明",
