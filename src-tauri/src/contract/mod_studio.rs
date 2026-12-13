@@ -1,6 +1,7 @@
 use super::CommandError;
 use nte_dps_tool::core::mod_market::{
-    ModMarketCatalog, ModMarketError, ModMarketErrorCode, ModMarketItem, ModMarketLocalizations,
+    MarketDeployment, ModMarketCatalog, ModMarketError, ModMarketErrorCode, ModMarketItem,
+    ModMarketLocalizations,
 };
 use serde::Serialize;
 use ts_rs::TS;
@@ -26,6 +27,9 @@ pub(crate) struct ModMarketItemSnapshot {
     pub capabilities: Vec<String>,
     pub package_size: u64,
     pub local_state: ModMarketLocalStateSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, inline)]
+    pub deployment: Option<MarketDeployment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
@@ -86,7 +90,7 @@ impl From<ModMarketLocalizations> for ModMarketLocalizationsSnapshot {
 impl ModMarketCatalogSnapshot {
     pub(crate) fn from_catalog(
         catalog: ModMarketCatalog,
-        local_status: impl Fn(&ModMarketItem) -> ModMarketLocalStateSnapshot,
+        local_status: impl Fn(&ModMarketItem) -> (ModMarketLocalStateSnapshot, Option<MarketDeployment>),
     ) -> Self {
         Self {
             published_at: catalog.published_at,
@@ -95,7 +99,7 @@ impl ModMarketCatalogSnapshot {
                 .mods
                 .into_iter()
                 .map(|item| {
-                    let local_state = local_status(&item);
+                    let (local_state, deployment) = local_status(&item);
                     ModMarketItemSnapshot {
                         component: item.component,
                         id: item.id,
@@ -106,6 +110,7 @@ impl ModMarketCatalogSnapshot {
                         capabilities: item.capabilities,
                         package_size: item.package_size,
                         local_state,
+                        deployment,
                     }
                 })
                 .collect(),

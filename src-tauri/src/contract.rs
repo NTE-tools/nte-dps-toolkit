@@ -352,6 +352,14 @@ fn start_issue_snapshot(code: CoreErrorCode) -> CaptureIssueSnapshot {
             "capture_environment_unavailable",
             "Capture environment unavailable",
         ),
+        CoreErrorCode::NativeBattleInUse => (
+            "native_battle_in_use",
+            "Another tool is recording this battle. Stop recording there, then start again here.",
+        ),
+        CoreErrorCode::NativeChannelBusy => (
+            "native_channel_busy",
+            "The game connection is in use. Pause the other tool’s connection, then try again.",
+        ),
         CoreErrorCode::CaptureAlreadyRunning => {
             ("capture_already_running", "Live capture is already running")
         }

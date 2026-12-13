@@ -26,6 +26,43 @@ describe("separate market categories", () => {
       expect(card).not.toMatch(/nte-host|nte-loader|uetools-driver/);
     }
   });
+  it("distinguishes game reuse, a newer offer and a verified download", () => {
+    setFrontendLanguage("en");
+    const plugin = marketFixture.mods.find(
+      (item) => item.component === "plugin",
+    )!;
+    const card = (
+      deployment: "reused" | "pendingDeployment" | "updateAvailable",
+      current = false,
+    ) => {
+      const item = {
+        ...plugin,
+        deployment,
+        localState: current
+          ? { status: "installed" as const, enabled: true, current: true }
+          : { status: "notInstalled" as const },
+      };
+      const catalog = { ...marketFixture, mods: [item] };
+      return renderToStaticMarkup(
+        <ModMarketPanel
+          market={{ ...market, state: { status: "ready", catalog } }}
+        />,
+      );
+    };
+    for (const current of [false, true]) {
+      const reused = card("reused", current);
+      expect(reused.match(/Reused/g)).toHaveLength(1);
+      expect(reused).toMatch(
+        /<button\b[^>]*\bdisabled=""[^>]*>(?:(?!<\/button>)[\s\S])*Reused<\/button>/,
+      );
+      expect(reused).not.toMatch(
+        /Download plugin|Updates available|Update plugin/,
+      );
+    }
+    expect(card("pendingDeployment", true)).toContain("Pending deployment");
+    expect(card("updateAvailable")).toContain("Update plugin");
+    expect(card("updateAvailable")).toContain('aria-label="Updates available"');
+  });
   it("marks only installed components with different verified content", () => {
     const catalog = {
       ...marketFixture,

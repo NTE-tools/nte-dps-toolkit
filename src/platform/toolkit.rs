@@ -201,6 +201,35 @@ pub struct ToolkitClient {
     pid: u32,
     created: u64,
 }
+fn handle_creation_time(process: HANDLE) -> Option<u64> {
+    // SAFETY: the caller owns this query handle and all four output slots are live.
+    unsafe {
+        let mut times = [FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        }; 4];
+        if GetProcessTimes(
+            process,
+            &mut times[0],
+            &mut times[1],
+            &mut times[2],
+            &mut times[3],
+        ) == 0
+        {
+            return None;
+        }
+        let created = u64::from(times[0].dwHighDateTime) << 32 | u64::from(times[0].dwLowDateTime);
+        Some(created)
+    }
+}
+#[cfg(feature = "desktop")]
+pub(super) fn creation_time(pid: u32) -> Option<u64> {
+    // SAFETY: query-only handle, not inherited and closed by Handle.
+    let process =
+        Handle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }).ok()?;
+    handle_creation_time(process.0)
+}
+
 impl ToolkitClient {
     pub fn open(pid: u32) -> Result<Self, ToolkitError> {
         let prefix = format!("Local\\NTE.Toolkit.v1.{pid}");
@@ -232,22 +261,7 @@ impl ToolkitClient {
                 return Err(ToolkitError::Unavailable);
             }
             let view = Mapping(address.Value.cast());
-            let mut times = [FILETIME {
-                dwLowDateTime: 0,
-                dwHighDateTime: 0,
-            }; 4];
-            if GetProcessTimes(
-                process.0,
-                &mut times[0],
-                &mut times[1],
-                &mut times[2],
-                &mut times[3],
-            ) == 0
-            {
-                return Err(ToolkitError::Unavailable);
-            }
-            let created =
-                u64::from(times[0].dwHighDateTime) << 32 | u64::from(times[0].dwLowDateTime);
+            let created = handle_creation_time(process.0).ok_or(ToolkitError::Unavailable)?;
             let result = Self {
                 view,
                 _mapping: mapping,
@@ -423,8 +437,30 @@ impl ToolkitClient {
         text: &str,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, ToolkitError> {
-        self.call_request(command, argument, text, (0, 0), cancelled)
+        self.call_request(
+            command,
+            argument,
+            text,
+            (0, 0),
+            Duration::from_secs(5),
+            cancelled,
+        )
     }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn hud_presence(&self, owner: &str, online: bool) -> Result<(), ToolkitError> {
+        const HUD_PRESENCE: u32 = 133;
+        self.call_request(
+            HUD_PRESENCE,
+            u32::from(online),
+            owner,
+            (0, 0),
+            Duration::from_millis(250),
+            &|| false,
+        )?;
+        Ok(())
+    }
+
     pub fn call_owned(
         &self,
         session: &str,
@@ -439,6 +475,7 @@ impl ToolkitClient {
             command,
             &format!("{session}\n{text}"),
             (owner, argument),
+            Duration::from_secs(5),
             cancelled,
         )
     }
@@ -448,12 +485,13 @@ impl ToolkitClient {
         argument: u32,
         text: &str,
         envelope: (u64, u32),
+        timeout: Duration,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>, ToolkitError> {
         if text.len() >= 512 || text.contains('\0') {
             return Err(ToolkitError::InvalidProtocol);
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + timeout;
         let _client = self.client.lock(deadline, cancelled)?;
         let first = self.exchange(
             command,

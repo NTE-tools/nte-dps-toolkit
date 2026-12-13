@@ -35,8 +35,8 @@ pub(crate) async fn execute_console_control(
 ) -> Result<(), CommandError> {
     console::validate_window(&window)?;
     match action {
-        ConsoleControlAction::StartCapture => start_capture(&state),
-        ConsoleControlAction::ToggleCapture => toggle_capture(&state),
+        ConsoleControlAction::StartCapture => start_capture(&state).await,
+        ConsoleControlAction::ToggleCapture => toggle_capture(&state).await,
         ConsoleControlAction::ResetSession => {
             state.ensure_session_undo_runtime_available()?;
             let worker_state = state.inner().clone();
@@ -73,27 +73,25 @@ pub(crate) async fn execute_console_control(
     }
 }
 
-fn start_capture(state: &AppState) -> Result<(), CommandError> {
+async fn start_capture(state: &AppState) -> Result<(), CommandError> {
     match state.capture_phase() {
         LiveCapturePhase::Starting | LiveCapturePhase::Running => Ok(()),
         LiveCapturePhase::Stopping
         | LiveCapturePhase::Idle
         | LiveCapturePhase::Stopped
-        | LiveCapturePhase::Failed => state
-            .request_capture_start(false)
-            .map_err(CommandError::from),
+        | LiveCapturePhase::Failed => state.start_capture_off_ui(false).await,
     }
 }
 
-fn toggle_capture(state: &AppState) -> Result<(), CommandError> {
+async fn toggle_capture(state: &AppState) -> Result<(), CommandError> {
     match state.capture_phase() {
         LiveCapturePhase::Starting | LiveCapturePhase::Running => {
             state.request_capture_stop().map_err(CommandError::from)
         }
         LiveCapturePhase::Stopping => Ok(()),
-        LiveCapturePhase::Idle | LiveCapturePhase::Stopped | LiveCapturePhase::Failed => state
-            .request_capture_start(false)
-            .map_err(CommandError::from),
+        LiveCapturePhase::Idle | LiveCapturePhase::Stopped | LiveCapturePhase::Failed => {
+            state.start_capture_off_ui(false).await
+        }
     }
 }
 

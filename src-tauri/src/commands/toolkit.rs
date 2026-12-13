@@ -19,7 +19,7 @@ use nte_dps_tool::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use tauri::{State, WebviewWindow};
+use tauri::{Manager, State, WebviewWindow};
 use ts_rs::TS;
 
 #[derive(Serialize, TS)]
@@ -335,6 +335,11 @@ pub(crate) async fn set_data_mode(
     let state = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         state.set_data_mode(mode)?;
+        if let Some(runtime) =
+            window.try_state::<nte_dps_tool::core::toolkit::hud_presence::HudPresence>()
+        {
+            runtime.wake();
+        }
         // Choosing a mode does not discard a recorded session. The normal Start
         // command retains its existing replace-current confirmation contract.
         Ok(snapshot(&state))
@@ -734,7 +739,7 @@ fn prepare_proxy_host(
             )
         }
     })?;
-    let has_local_manifest = shared_proxy_evidence_available(&root.join("game"));
+    let has_local_components = shared_proxy_evidence_available(&root.join("game"));
     let shared = verify_existing_shared_proxy(&destination, &root.join("game"));
     let unverified = || {
         CommandError::new(
@@ -746,8 +751,16 @@ fn prepare_proxy_host(
         return Err(directory_error());
     }
     match shared {
-        Ok(true) => return Ok(()),
-        Err(_) if !has_local_manifest => return Err(unverified()),
+        Ok(true)
+            if !has_local_components
+                || network::game_process_id().is_ok_and(|pid| pid.is_some()) =>
+        {
+            return Ok(());
+        }
+        Err(_) => return Err(unverified()),
+        Ok(false) if !has_local_components && shared_proxy_evidence_available(&destination) => {
+            return Err(unverified());
+        }
         _ => {}
     }
     if network::game_process_id()
@@ -759,7 +772,7 @@ fn prepare_proxy_host(
             "Close the game before deploying the proxy host, then restart it to load the host.",
         ));
     }
-    if has_local_manifest {
+    if has_local_components {
         // The shared deployer validates the prospective directory. Unchanged DLLs
         // can already be in the game directory rather than the local market cache.
         let runtime = root.join("game");

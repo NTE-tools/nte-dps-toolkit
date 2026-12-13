@@ -166,6 +166,18 @@ fn classify_process_enumeration_error(
 }
 
 fn find_process_id(executable: &str) -> Result<Option<u32>, NetworkProbeFailure> {
+    matching_process_id(executable, false)
+}
+
+#[cfg(feature = "desktop")]
+pub fn unique_game_process_id() -> Result<Option<u32>, NetworkProbeFailure> {
+    matching_process_id(GAME_PROCESS, true)
+}
+
+fn matching_process_id(
+    executable: &str,
+    require_unique: bool,
+) -> Result<Option<u32>, NetworkProbeFailure> {
     // SAFETY: Toolhelp snapshot functions are called with initialized structures and closed below.
     unsafe {
         let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -189,6 +201,7 @@ fn find_process_id(executable: &str) -> Result<Option<u32>, NetworkProbeFailure>
                 )
                 .map(|()| None);
             }
+            let mut found = None;
             loop {
                 let length = entry
                     .szExeFile
@@ -197,7 +210,12 @@ fn find_process_id(executable: &str) -> Result<Option<u32>, NetworkProbeFailure>
                     .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..length]);
                 if name.eq_ignore_ascii_case(executable) {
-                    return Ok(Some(entry.th32ProcessID));
+                    if !require_unique {
+                        return Ok(Some(entry.th32ProcessID));
+                    }
+                    if found.replace(entry.th32ProcessID).is_some() {
+                        return Ok(None);
+                    }
                 }
                 if Process32NextW(snapshot, &mut entry) == 0 {
                     let error = GetLastError();
@@ -205,7 +223,7 @@ fn find_process_id(executable: &str) -> Result<Option<u32>, NetworkProbeFailure>
                         ProcessEnumerationOperation::Next,
                         error,
                     )
-                    .map(|()| None);
+                    .map(|()| found);
                 }
             }
         })();

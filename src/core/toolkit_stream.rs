@@ -880,12 +880,27 @@ impl Cursor {
         Ok(out)
     }
 }
+// RPC messages can contain arbitrary data. Only emit fixed reasons and numeric codes.
+fn rpc_failure(value: &Value) -> Option<(i64, &'static str)> {
+    let code = value["code"].as_i64()?;
+    let reason = match value["message"].as_str() {
+        Some("not_ready") => "not_ready",
+        Some("capture_busy") => "capture_busy",
+        Some("control_timeout") => "control_timeout",
+        Some("start_failed") => "start_failed",
+        Some("invalid_params") => "invalid_params",
+        _ => "other",
+    };
+    Some((code, reason))
+}
+
 fn request(
     pipe: &CapturePipe,
     id: &str,
     method: &str,
     params: Value,
     stop: &AtomicBool,
+    rpc: &mut Option<(i64, &'static str)>,
 ) -> Result<Value, ToolkitError> {
     pipe.send(id, method, params)?;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -895,7 +910,8 @@ fn request(
             if v["id"] != id {
                 return Err(ToolkitError::InvalidProtocol);
             }
-            if v.get("error").is_some() {
+            if let Some(error) = v.get("error") {
+                *rpc = rpc_failure(error);
                 return Err(ToolkitError::Failed);
             }
             return v
@@ -909,24 +925,38 @@ fn request(
         std::thread::sleep(Duration::from_millis(2));
     }
 }
-pub(super) fn run(
+pub(crate) fn run(
     pid: u32,
     sender: EngineEventSink,
     stop: Arc<AtomicBool>,
     router: Arc<super::super::equipment_rpc::Router>,
     catalog: Arc<crate::engine::parser::AbilityCatalog>,
+    report: super::PluginFailureSink,
 ) {
+    let mut stage = "host.open";
+    let mut rpc = None;
     let result = (|| {
         sender
             .send(EngineEvent::Status("plugin native push connecting".into()))
             .map_err(|_| ToolkitError::Cancelled)?;
         let host = ToolkitClient::open(pid)?;
+        stage = "session.register";
         let relay = router.register(host.identity())?;
+        stage = "host.describe";
         if !host.describe()?.commands.contains(&100) {
             return Err(ToolkitError::Unsupported);
         }
+        stage = "pipe.open";
         let pipe = CapturePipe::open(&host)?;
-        let hello = request(&pipe, "hello", "hello", json!({"protocolVersion":1}), &stop)?;
+        stage = "hello";
+        let hello = request(
+            &pipe,
+            "hello",
+            "hello",
+            json!({"protocolVersion":1}),
+            &stop,
+            &mut rpc,
+        )?;
         if hello["protocolVersion"] != 1 || hello["gamePid"] != pid || hello["ready"] != true {
             return Err(ToolkitError::Unavailable);
         }
@@ -941,19 +971,22 @@ pub(super) fn run(
             return Err(ToolkitError::Unsupported);
         }
         let provider = text(&hello, "providerId")?.to_owned();
-        let status = request(&pipe, "status", "status.get", json!({}), &stop)?;
+        stage = "status.get";
+        let status = request(&pipe, "status", "status.get", json!({}), &stop, &mut rpc)?;
         if text(&status, "providerId")? != provider {
             return Err(ToolkitError::SessionChanged);
         }
         if status["capturing"] != false {
             return Err(ToolkitError::Busy);
         }
+        stage = "combat.start";
         let start = request(
             &pipe,
             "start",
             "combat.start",
             json!({"rawEvidence":false,"abyssEvents":true,"abyssSchema":3,"roundEvents":true}),
             &stop,
+            &mut rpc,
         )?;
         if start["abyssEvents"] != true || start["abyssSchema"] != 3 || start["roundEvents"] != true
         {
@@ -979,8 +1012,16 @@ pub(super) fn run(
         let mut final_clock = false;
         let mut control = ControlRelayState::new();
         loop {
+            stage = if stopping.is_some() {
+                "combat.stop"
+            } else if cursor.clock_ready {
+                "stream"
+            } else {
+                "first_clock"
+            };
             control.expire_if_needed(Instant::now());
             if stop.load(Ordering::Acquire) && stopping.is_none() && !cursor.ended {
+                stage = "combat.stop";
                 pipe.send("stop", "combat.stop", json!({"captureId":capture}))?;
                 stopping = Some(Instant::now() + Duration::from_secs(5));
             }
@@ -1015,7 +1056,8 @@ pub(super) fn run(
                     continue;
                 };
                 let events = if let Some(id) = v["id"].as_str() {
-                    if v.get("error").is_some() {
+                    if let Some(error) = v.get("error") {
+                        rpc = rpc_failure(error);
                         return Err(ToolkitError::Failed);
                     }
                     if id == "stop" {
@@ -1030,11 +1072,13 @@ pub(super) fn run(
                         if cursor.ended || stop_reply {
                             final_clock = true;
                         }
+                        stage = "clock.validate";
                         cursor.clock(v["result"].clone())?
                     } else {
                         return Err(ToolkitError::InvalidProtocol);
                     }
                 } else {
+                    stage = "event.validate";
                     cursor.notification(bytes, v)?
                 };
                 for e in events {
@@ -1047,11 +1091,17 @@ pub(super) fn run(
                 break;
             }
             if !cursor.clock_ready && Instant::now() >= clock_start_deadline {
+                stage = "first_clock.wait";
                 return Err(ToolkitError::Unavailable);
             }
             if pending.as_ref().is_some_and(|p| Instant::now() >= p.1)
                 || stopping.is_some_and(|d| Instant::now() >= d)
             {
+                stage = if stopping.is_some() {
+                    "combat.stop.wait"
+                } else {
+                    "clock.wait"
+                };
                 return Err(ToolkitError::Timeout);
             }
         }
@@ -1060,6 +1110,7 @@ pub(super) fn run(
     if let Err(e) = result
         && e != ToolkitError::Cancelled
     {
+        report(stage, e, rpc);
         let _ = sender.send(EngineEvent::Error(format!("plugin native push: {e}")));
     }
     let _ = sender.send(EngineEvent::CaptureStopped);
@@ -1132,6 +1183,18 @@ impl Drop for ControlRelayState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn plugin_failure_reports_only_safe_codes() {
+        assert_eq!(
+            rpc_failure(&json!({"code":-32001,"message":"control_timeout"})),
+            Some((-32001, "control_timeout"))
+        );
+        assert_eq!(
+            rpc_failure(&json!({"code":-32001,"message":"private payload"})),
+            Some((-32001, "other"))
+        );
+        assert_eq!(rpc_failure(&json!({"code":"not a number"})), None);
+    }
     fn frame(seq: u64, method: &str, more: Value) -> Value {
         let mut p = json!({"providerId":"p","captureId":"c","seq":seq.to_string()});
         p.as_object_mut()

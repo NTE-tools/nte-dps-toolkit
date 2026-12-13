@@ -5,6 +5,17 @@ use nte_dps_tool::core::capture::{
 use super::*;
 
 impl AppState {
+    pub(crate) async fn start_capture_off_ui(
+        &self,
+        replace: bool,
+    ) -> Result<(), crate::contract::CommandError> {
+        let state = self.clone();
+        tauri::async_runtime::spawn_blocking(move || state.request_capture_start(replace))
+            .await
+            .map_err(|_| PresentationError::StateUnavailable)?
+            .map_err(Into::into)
+    }
+
     pub(crate) fn request_capture_start(&self, replace_current: bool) -> Result<(), CoreError> {
         self.0
             .replay_import
@@ -19,7 +30,7 @@ impl AppState {
             }
             let config = self.ui_config();
             if config.data_mode == nte_dps_tool::core::toolkit::DataMode::Plugin {
-                let pid = nte_dps_tool::platform::network::game_process_id()
+                let pid = nte_dps_tool::platform::network::unique_game_process_id()
                     .map_err(|_| {
                         CoreError::new(
                             CoreErrorCode::SystemProbeFailed,
@@ -32,7 +43,12 @@ impl AppState {
                             "plugin host not running",
                         )
                     })?;
-                return self.0.live_capture.request_plugin_start(pid);
+                return self.0.live_capture.request_plugin_start_with_diagnostics(
+                    pid,
+                    |stage, error, rpc| {
+                        log::warn!("plugin_capture_failed stage={stage} error={error} rpc={rpc:?}");
+                    },
+                );
             }
             let device = config
                 .manual_capture_device
@@ -54,6 +70,9 @@ impl AppState {
             .replay_import
             .release(ReplayImportReservationState::CaptureStart)
             .map_err(ReplayImportError::into_core)?;
+        if let Err(error) = &result {
+            log::warn!("capture_start_failed stage=request error={:?}", error.code);
+        }
         if result.is_ok() {
             self.return_main_presentation_to_live();
             self.bump_settings_revision();

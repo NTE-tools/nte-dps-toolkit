@@ -809,12 +809,46 @@ impl LiveCaptureService {
 
     #[cfg(feature = "desktop")]
     pub fn request_plugin_start(&self, pid: u32) -> Result<(), CoreError> {
+        self.request_plugin_start_with_diagnostics(pid, |_, _, _| {})
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn request_plugin_start_with_diagnostics(
+        &self,
+        pid: u32,
+        report: super::toolkit::PluginFailureSink,
+    ) -> Result<(), CoreError> {
+        // Reserve before start_replay replaces the current report or starts a producer.
+        let reservation = crate::platform::capture_pipe::reserve_battle(pid)
+            .map_err(|e| CoreError::new(CoreErrorCode::SystemProbeFailed, e.to_string()))?
+            .ok_or_else(|| {
+                let code = if matches!(
+                    self.status().phase,
+                    LiveCapturePhase::Starting
+                        | LiveCapturePhase::Running
+                        | LiveCapturePhase::Stopping
+                ) {
+                    CoreErrorCode::CaptureAlreadyRunning
+                } else {
+                    CoreErrorCode::NativeBattleInUse
+                };
+                CoreError::new(code, "native battle capture already reserved")
+            })?;
+        if crate::platform::capture_pipe::connection_busy(pid) {
+            return Err(CoreError::new(
+                CoreErrorCode::NativeChannelBusy,
+                "native connection in use",
+            ));
+        }
         let router = self.0.equipment_rpc.clone();
         let catalog = Arc::clone(&self.0.resources.ability_catalog);
         self.start_replay(CaptureQualitySource::Plugin, move |sender, stop| {
             thread::Builder::new()
                 .name("nte-plugin-session".into())
-                .spawn(move || super::toolkit::run(pid, sender, stop, router, catalog))
+                .spawn(move || {
+                    let _reservation = reservation;
+                    super::toolkit::run_with_diagnostics(pid, sender, stop, router, catalog, report)
+                })
         })
     }
 
@@ -1837,6 +1871,42 @@ mod tests {
         AbyssEvent, EmptyCurtainCharacter, EmptyCurtainItem, Hit, HitCharacterSource, HitDirection,
         HtItemNetId, PacketObservation,
     };
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn native_battle_conflict_preserves_the_session_and_releases_after_failure() {
+        let pid = std::process::id();
+        let reserved = crate::platform::capture_pipe::reserve_battle(pid)
+            .unwrap()
+            .unwrap();
+        let service = LiveCaptureService::new(LiveCaptureResources::default());
+        let before = service.status();
+        assert_eq!(
+            service.request_plugin_start(pid).unwrap_err().code,
+            CoreErrorCode::NativeBattleInUse
+        );
+        assert_eq!(service.status().phase, before.phase);
+        assert_eq!(service.status().issue, before.issue);
+        assert!(
+            crate::platform::capture_pipe::reserve_battle(pid)
+                .unwrap()
+                .is_none()
+        );
+        drop(reserved);
+        // No Toolkit host is attached to the test runner. The failed worker must release.
+        service.request_plugin_start(pid).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            if crate::platform::capture_pipe::reserve_battle(pid)
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < until, "recording claim leaked");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     #[test]
     fn plugin_stream_uses_owned_session_without_packet_capture() {

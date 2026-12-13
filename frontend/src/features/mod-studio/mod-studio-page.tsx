@@ -95,7 +95,7 @@ export function ModStudioWorkspace() {
   const updatesAvailable =
     market.state.status === "ready" &&
     market.state.catalog.mods.some(hasModMarketUpdate);
-  const run = async (action: () => Promise<unknown>) => {
+  const run = async (action: () => Promise<unknown>, hostAction = false) => {
     if (busy.current) return;
     busy.current = true;
     serial.current += 1;
@@ -104,6 +104,7 @@ export function ModStudioWorkspace() {
     try {
       await action();
       if (alive.current) await refresh();
+      if (alive.current && hostAction) void market.refresh();
     } catch (e) {
       if (alive.current) setError(toCommandError(e));
     } finally {
@@ -275,7 +276,7 @@ export function ModStudioWorkspace() {
                     onOpenMarket={() => setTab("market")}
                     panel={panel}
                     pending={pending}
-                    run={run}
+                    run={(action) => run(action, true)}
                   />
                 )}
               </div>

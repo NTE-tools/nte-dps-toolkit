@@ -1,9 +1,21 @@
 import { invoke, type InvokeArgs } from "@tauri-apps/api/core";
 
+import { create } from "zustand";
 import { tf } from "@/lib/i18n";
 import type { CommandError } from "@/lib/tauri/generated/CommandError";
 
 export type { CommandError };
+
+export const useCaptureConflict = create<CommandError | null>(() => null);
+
+export function reportCaptureConflict(issue: CommandError) {
+  if (
+    issue.code === "native_battle_in_use" ||
+    issue.code === "native_channel_busy"
+  ) {
+    useCaptureConflict.setState(issue, true);
+  }
+}
 
 const BRIDGE_UNAVAILABLE: CommandError = {
   code: "bridge_unavailable",
@@ -39,6 +51,8 @@ export async function invokeCommand<T>(
   try {
     return await invoke<T>(command, arguments_);
   } catch (error) {
-    throw toCommandError(error);
+    const issue = toCommandError(error);
+    reportCaptureConflict(issue);
+    throw issue;
   }
 }

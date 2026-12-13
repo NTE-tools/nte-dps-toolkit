@@ -3,4 +3,4 @@ import type { ComponentKind } from "./ComponentKind";
 import type { ModMarketLocalStateSnapshot } from "./ModMarketLocalStateSnapshot";
 import type { ModMarketLocalizationsSnapshot } from "./ModMarketLocalizationsSnapshot";
 
-export type ModMarketItemSnapshot = { component: ComponentKind, id: string, bindings: Array<string>, localizations: ModMarketLocalizationsSnapshot, version: string, author: string, capabilities: Array<string>, packageSize: number, localState: ModMarketLocalStateSnapshot, };
+export type ModMarketItemSnapshot = { component: ComponentKind, id: string, bindings: Array<string>, localizations: ModMarketLocalizationsSnapshot, version: string, author: string, capabilities: Array<string>, packageSize: number, localState: ModMarketLocalStateSnapshot, deployment?: "reused" | "updateAvailable" | "pendingDeployment", };

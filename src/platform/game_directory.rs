@@ -61,6 +61,58 @@ pub fn toolkit_game_directory(manual: Option<&Path>) -> Result<PathBuf, GameDire
     }
 }
 
+/// Display only: never persist a process-derived path or use it for deployment or removal.
+pub fn market_game_directory(manual: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = manual {
+        return resolve_manual_game_directory(path).ok();
+    }
+    market_location(game_installation_directories(), running_game_image)
+}
+
+fn market_location(
+    registered: Result<Vec<(GameRegion, PathBuf)>, GameDirectoryError>,
+    image: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    match registered {
+        Ok(mut dirs) if dirs.len() == 1 => dirs.pop().map(|(_, path)| path),
+        Err(GameDirectoryError::GameInstallationNotFound) => {
+            let exe = image()?;
+            if !exe.is_absolute()
+                || !exe.file_name()?.eq_ignore_ascii_case(GAME_EXECUTABLE_NAME)
+                || !exe.is_file()
+            {
+                return None;
+            }
+            exe.parent()?.canonicalize().ok()
+        }
+        _ => None,
+    }
+}
+
+fn running_game_image() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        },
+    };
+    let pid = super::network::unique_game_process_id().ok()??;
+    let mut buf = vec![0u16; 32768];
+    let mut len = buf.len() as u32;
+    // SAFETY: only query the executable path; len is in UTF-16 units. Close on both outcomes.
+    let ok = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(handle);
+        ok
+    };
+    (ok != 0).then(|| PathBuf::from(std::ffi::OsString::from_wide(&buf[..len as usize])))
+}
+
 /// Automatic proxy deployment never guesses between installations or uses a stale manual path.
 pub fn automatic_toolkit_game_directory() -> Result<PathBuf, GameDirectoryError> {
     let directories = game_installation_directories()?;
@@ -207,6 +259,42 @@ mod tests {
         ));
         fs::create_dir_all(&path).expect("test directory should be created");
         path
+    }
+
+    #[test]
+    fn portable_market_uses_a_valid_game_image_only_without_a_registration() {
+        let dir = test_directory("portable-market");
+        let exe = dir.join(GAME_EXECUTABLE_NAME);
+        let missing = Err(GameDirectoryError::GameInstallationNotFound);
+        let running = || Some(exe.clone());
+        assert_eq!(market_location(missing.clone(), running), None);
+        fs::write(&exe, []).unwrap();
+        assert_eq!(
+            market_location(missing.clone(), running),
+            Some(dir.canonicalize().unwrap())
+        );
+        assert_eq!(market_location(missing.clone(), || None), None);
+        let other = dir.join("other.exe");
+        fs::write(&other, []).unwrap();
+        assert_eq!(market_location(missing, || Some(other)), None);
+        assert_eq!(market_game_directory(Some(&dir.join("missing"))), None);
+        assert_eq!(
+            market_game_directory(Some(&dir)),
+            Some(dir.canonicalize().unwrap())
+        );
+        let registered = vec![(GameRegion::China, dir.join("registered"))];
+        assert_eq!(
+            market_location(Ok(registered.clone()), running),
+            Some(dir.join("registered"))
+        );
+        let mut ambiguous = registered;
+        ambiguous.push((GameRegion::Global, dir.join("global")));
+        assert_eq!(market_location(Ok(ambiguous), running), None);
+        assert_eq!(
+            market_location(Err(GameDirectoryError::Registry("error".into())), running),
+            None
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

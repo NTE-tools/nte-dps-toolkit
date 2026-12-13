@@ -80,7 +80,7 @@ pub(crate) async fn install_main_dps_update(
 }
 
 #[tauri::command]
-pub(crate) fn start_main_dps_capture(
+pub(crate) async fn start_main_dps_capture(
     replace_current: bool,
     app: AppHandle,
     state: State<'_, AppState>,
@@ -90,7 +90,7 @@ pub(crate) fn start_main_dps_capture(
     if state.session_has_data()? && !replace_current {
         return Err(confirmation_required());
     }
-    state.request_capture_start(replace_current)?;
+    state.start_capture_off_ui(replace_current).await?;
     island::publish_notice(
         &app,
         state.inner(),

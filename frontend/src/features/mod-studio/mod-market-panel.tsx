@@ -214,9 +214,16 @@ function MarketItem({
 }) {
   const local = modMarketLocalStatus(item);
   const installed = local.installed || installState.status === "installed";
-  const active = installed && local.current;
   const unreadable = local.unreadable;
   const working = installState.status === "installing";
+  const reused = item.deployment === "reused";
+  const upgrade = item.deployment === "updateAvailable";
+  const active = reused || (installed && local.current);
+  const activeLabel = reused
+    ? "Reused"
+    : item.deployment === "pendingDeployment"
+      ? "Pending deployment"
+      : "Installed";
   const localized = localizedModMarketText(item, language);
   const installError =
     installState.status === "error"
@@ -271,6 +278,11 @@ function MarketItem({
           </span>
         ))}
       </div>
+      {!active && !unreadable && upgrade && (
+        <p role="status" className="mt-3 text-sm font-medium">
+          {t("Component update available")}
+        </p>
+      )}
       <Button
         className="mt-4 w-full"
         variant={active ? "outline" : "default"}
@@ -284,21 +296,23 @@ function MarketItem({
         ) : (
           <Download aria-hidden="true" />
         )}
-        {t(
-          unreadable !== null
-            ? "Local Mod state unavailable"
+        {unreadable !== null
+          ? t("Local Mod state unavailable")
+          : working
+            ? t("Downloading and verifying...")
             : active
-              ? "Installed"
-              : installState.status === "installing"
-                ? "Downloading and verifying..."
-                : installed
-                  ? item.component === "plugin"
-                    ? "Update plugin"
-                    : "Update component"
-                  : item.component === "plugin"
-                    ? "Download plugin"
-                    : "Download component",
-        )}
+              ? t(activeLabel)
+              : installed || upgrade
+                ? t(
+                    item.component === "plugin"
+                      ? "Update plugin"
+                      : "Update component",
+                  )
+                : t(
+                    item.component === "plugin"
+                      ? "Download plugin"
+                      : "Download component",
+                  )}
       </Button>
       {unreadable !== null ? (
         <p className="mt-2 text-xs text-destructive" role="alert">

@@ -147,7 +147,17 @@ fn dispatch_global_action(app: &AppHandle, state: &AppState, action: GlobalHotke
                 }
             };
             if let Err(error) = result {
-                log::error!("toggle capture from global hotkey failed: {}", error.detail);
+                use nte_dps_tool::core::CoreErrorCode;
+                match error.code {
+                    CoreErrorCode::NativeBattleInUse | CoreErrorCode::NativeChannelBusy => {
+                        request_main_confirmation(
+                            app,
+                            state,
+                            &crate::contract::CommandError::from(error),
+                        );
+                    }
+                    _ => log::error!("toggle capture from global hotkey failed: {:?}", error.code),
+                }
             }
         }
         GlobalHotkeyAction::ResetSession => {
@@ -202,7 +212,11 @@ fn dispatch_global_action(app: &AppHandle, state: &AppState, action: GlobalHotke
     }
 }
 
-fn request_main_confirmation(app: &AppHandle, state: &AppState, action: &'static str) {
+fn request_main_confirmation(
+    app: &AppHandle,
+    state: &AppState,
+    action: impl serde::Serialize + Clone,
+) {
     if let Err(error) = crate::windows::unlock_all_overlays_passthrough(app, state) {
         log::error!("disable overlay passthrough before confirmation modal failed: {error:?}");
     }

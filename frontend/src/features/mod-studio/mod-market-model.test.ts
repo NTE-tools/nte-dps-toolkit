@@ -129,3 +129,18 @@ it("shows update notifications only for a verified installed content mismatch", 
     }),
   ).toBe(false);
 });
+
+it("does not use stale cache bytes as proof of a newer game component", () => {
+  const localState = {
+    status: "installed" as const,
+    current: false,
+    enabled: true,
+  };
+  expect(hasModMarketUpdate({ ...ITEM, localState })).toBe(true);
+  expect(
+    hasModMarketUpdate({ ...ITEM, localState, deployment: "reused" }),
+  ).toBe(false);
+  expect(hasModMarketUpdate({ ...ITEM, deployment: "updateAvailable" })).toBe(
+    true,
+  );
+});

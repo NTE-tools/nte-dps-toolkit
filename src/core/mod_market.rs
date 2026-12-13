@@ -19,8 +19,8 @@ use shared_layout::{
     has_shared_sidecar, is_shared_plugin, pending_component_switch, reparse_point,
 };
 pub use shared_release::{
-    deploy_signed_shared_proxy, install_market_component, needs_shared_catalog_refresh,
-    shared_proxy_evidence_available, verify_existing_shared_proxy,
+    MarketDeployment, MarketView, deploy_signed_shared_proxy, install_market_component,
+    remember_market_catalog, shared_proxy_evidence_available, verify_existing_shared_proxy,
 };
 
 fn validate_mod_id(id: &str) -> Result<(), ()> {
@@ -106,6 +106,7 @@ pub struct ModMarketItem {
     pub bindings: Vec<String>,
     pub localizations: ModMarketLocalizations,
     pub version: Version,
+    pub component_version: Option<Version>,
     pub author: String,
     pub capabilities: Vec<String>,
     pub package_url: String,
@@ -190,6 +191,7 @@ struct CatalogItem {
     bindings: Vec<String>,
     localizations: CatalogLocalizations,
     version: String,
+    component_version: Option<String>,
     author: String,
     #[serde(default)]
     capabilities: Vec<String>,
@@ -317,6 +319,10 @@ fn parse_authenticated_catalog_payload(payload: &str) -> Result<ModMarketCatalog
             bindings: item.bindings,
             localizations,
             version,
+            component_version: item
+                .component_version
+                .as_deref()
+                .and_then(shared_release::pe_version),
             author: item.author,
             capabilities: item.capabilities,
             package_url: item.artifact.url,
@@ -479,7 +485,7 @@ const PROXY_RECEIPT: &str = ".nte-proxy.json";
 const MAX_PROXY_RECEIPT_BYTES: u64 = 16 * 1024;
 
 fn require_legacy_proxy_layout(runtime: &Path) -> Result<(), ModMarketError> {
-    if shared_release::manifest_present(runtime)? {
+    if shared_release::manifest_present(runtime)? || shared_proxy_evidence_available(runtime) {
         return Err(proxy_conflict());
     }
     if has_shared_sidecar(runtime).map_err(|_| proxy_io())? {
@@ -589,7 +595,8 @@ pub fn uninstall_proxy(runtime: &Path, destination: &Path) -> Result<(), ModMark
         return Err(proxy_conflict());
     }
     let receipt = read_proxy_receipt(&destination)?;
-    let shared = shared_release::manifest_present(&destination)?;
+    let shared = shared_release::manifest_present(&destination)?
+        || shared_proxy_evidence_available(&destination);
     if shared {
         // A shared record proves identity, not who is allowed to uninstall it.
         shared_release::check_removal(&destination, receipt.as_ref().ok_or_else(proxy_conflict)?)?;
@@ -650,9 +657,6 @@ pub fn uninstall_proxy(runtime: &Path, destination: &Path) -> Result<(), ModMark
     });
     for path in paths {
         std::fs::remove_file(path).map_err(|_| proxy_io())?;
-    }
-    if shared {
-        std::fs::remove_file(destination.join(shared_release::MANIFEST)).map_err(|_| proxy_io())?;
     }
     if has_receipt {
         std::fs::remove_file(destination.join(PROXY_RECEIPT)).map_err(|_| proxy_io())?;
@@ -791,9 +795,11 @@ fn publish_proxy_files(
     let staging = destination.join(format!(".nte-stage-{}-{stamp}", std::process::id()));
     fs::create_dir(&staging).map_err(|_| proxy_io())?;
     let switch = destination.join(shared_layout::TOOLKIT_SWITCH_INTENT);
-    let shared = files
-        .iter()
-        .any(|f| f.target == destination.join(shared_release::MANIFEST));
+    let shared = files.iter().any(|f| {
+        shared_release::CATALOG_DLL_PATHS
+            .iter()
+            .any(|path| f.target == destination.join(path))
+    });
     if shared && fs::File::create_new(&switch).is_err() {
         fs::remove_dir(&staging).map_err(|_| proxy_io())?;
         return Err(proxy_conflict());
@@ -1049,6 +1055,7 @@ mod tests {
                 japanese: localized,
             },
             version: Version::new(1, 0, 0),
+            component_version: None,
             author: "Fixture".into(),
             capabilities: vec![],
             package_url: String::new(),
@@ -1654,6 +1661,7 @@ with native_directory_lease(root):
                 },
             },
             version: Version::new(1, 0, 0),
+            component_version: None,
             author: "NTE".to_owned(),
             capabilities: vec!["viewport.tick".to_owned()],
             package_url: format!("{MOD_MARKET_PACKAGE_URL_PREFIX}sample-1.0.0.dll"),

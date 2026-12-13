@@ -1,6 +1,7 @@
 import { StrictMode, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 
+import { CaptureConflictDialog } from "@/components/nte/capture-conflict-dialog";
 import { WindowMotionBoundary } from "@/components/nte/window-motion-boundary";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { bootstrapCharacterAvatarCatalog } from "@/lib/character-avatar";
@@ -45,7 +46,10 @@ export function renderWindow(
   createRoot(document.getElementById("root")!).render(
     <StrictMode>
       <TooltipProvider>
-        <WindowMotionBoundary>{content}</WindowMotionBoundary>
+        <WindowMotionBoundary>
+          {content}
+          <CaptureConflictDialog />
+        </WindowMotionBoundary>
       </TooltipProvider>
     </StrictMode>,
   );

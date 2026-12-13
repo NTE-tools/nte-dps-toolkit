@@ -18,34 +18,39 @@ fn fixture() -> (PathBuf, PathBuf, PathBuf) {
     (root, cache, game)
 }
 
-fn offer(dir: &Path, tag: u8) -> LocalSet {
-    let mut caps = NATIVE_PUSH_REQUIRED_CAPABILITIES.to_vec();
-    caps.sort_unstable();
-    let rows: Vec<_> = CATALOG_DLL_PATHS
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let (_, mut bytes) = component_fixture(if i == 0 {
-                ComponentKind::Host
-            } else {
-                ComponentKind::Plugin
-            });
-            bytes[180] = tag;
-            fs::write(dir.join(p), &bytes).unwrap();
-            let row = json!({"schema":"nte.component/1","path":p,"version":format!("6.1.{tag}"),
-          "source_commit":"a".repeat(40),"sha256":hex::encode(Sha256::digest(&bytes)),
-          "size":bytes.len(),"host_protocol":1,"plugin_contract":6,"capture_protocol_version":1,
-          "capture_capabilities":caps});
-            json!({"payload":row.to_string()})
-        })
-        .collect();
-    let payload = json!({"schema":6,"shared_components":{"components":rows}});
-    LocalSet::decode(
-        json!({"payload":payload.to_string()})
-            .to_string()
-            .into_bytes(),
-    )
-    .unwrap()
+fn offer(dir: &Path, tag: u8) -> SharedRelease {
+    let mut members = BTreeMap::new();
+    for path in CATALOG_DLL_PATHS {
+        let (_, mut bytes) = component_fixture(if path == "d3d12.dll" {
+            ComponentKind::Host
+        } else {
+            ComponentKind::Plugin
+        });
+        bytes[180] = tag;
+        members.insert(
+            path.into(),
+            SharedMember {
+                size: bytes.len() as u64,
+                sha256: Sha256::digest(&bytes).into(),
+            },
+        );
+        fs::write(dir.join(path), bytes).unwrap();
+    }
+    SharedRelease { members }
+}
+
+// Synthetic PE fixture: only the platform resource reader is replaced.
+fn deploy_candidate(
+    cache: &Path,
+    game: &Path,
+    closed: impl FnOnce() -> bool,
+    next: SharedRelease,
+    floors: &Minimums,
+) -> Result<bool, ModMarketError> {
+    super::deploy_candidate(cache, game, closed, next, floors, |p, _| {
+        let tag = *fs::read(p).ok()?.get(180)?;
+        (tag > 0).then(|| Version::new(6, 1, tag as u64))
+    })
 }
 
 #[test]
@@ -67,12 +72,14 @@ fn dps_receipt_tracks_only_written_members_and_rejects_foreign_replacement() {
         assert_eq!(fs::read(game.join(path)).unwrap()[180], tag);
     }
     let foreign = offer(&game, 3);
-    fs::write(game.join(MANIFEST), &foreign.raw).unwrap();
-    assert!(verify_existing_shared_proxy(&game, &cache).unwrap());
+    fs::write(game.join(MANIFEST), b"stale").unwrap();
     assert!(uninstall_proxy(&cache, &game).is_err());
     assert!(deploy_proxy(&cache, &game, true).is_err());
     assert_eq!(fs::read(game.join(PROXY_RECEIPT)).unwrap(), updated);
-    assert!(foreign.release.matches_installed(&game).unwrap());
+    assert_eq!(
+        files(&game).unwrap()["d3d12.dll"],
+        foreign.members["d3d12.dll"]
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -81,15 +88,16 @@ fn calc_first_repair_never_claims_existing_dlls_or_falls_back_to_force() {
     let (root, cache, game) = fixture();
     let floors = Minimums::new(None).unwrap();
     fs::create_dir(game.join("plugins")).unwrap();
-    let old = offer(&game, 2);
-    fs::write(game.join(MANIFEST), old.raw).unwrap();
+    offer(&game, 2);
+    fs::write(game.join(MANIFEST), b"legacy").unwrap();
     fs::remove_file(game.join(CATALOG_DLL_PATHS[2])).unwrap();
     assert!(deploy_candidate(&cache, &game, || true, offer(&cache, 3), &floors).unwrap());
-    assert!(verify_existing_shared_proxy(&game, &cache).unwrap());
+    assert_eq!(files(&game).unwrap().len(), 4);
     assert!(!game.join(PROXY_RECEIPT).exists());
     assert!(uninstall_proxy(&cache, &game).is_err());
     assert_eq!(fs::read(game.join(CATALOG_DLL_PATHS[2])).unwrap()[180], 3);
     fs::write(game.join(MANIFEST), b"broken").unwrap();
+    fs::write(game.join("d3d12.dll"), b"unknown").unwrap();
     assert!(deploy_proxy(&cache, &game, true).is_err());
     assert!(deploy_candidate(&cache, &game, || true, offer(&cache, 3), &floors).is_err());
     assert_eq!(fs::read(game.join(MANIFEST)).unwrap(), b"broken");
@@ -120,8 +128,8 @@ fn dps_only_removal_preserves_unowned_files_and_cache() {
 #[test]
 fn unsigned_download_cannot_authorize_a_game_write() {
     let (root, cache, game) = fixture();
-    let candidate = offer(&cache, 2);
-    fs::write(cache.join(MANIFEST), candidate.raw).unwrap();
+    offer(&cache, 2);
+    fs::write(cache.join(MANIFEST), b"unsigned").unwrap();
     assert!(deploy_signed_shared_proxy(&cache, &game, || true).is_err());
     assert!(deploy_proxy(&cache, &game, true).is_err());
     assert!(!game.join(MANIFEST).exists() && !game.join("d3d12.dll").exists());
@@ -135,27 +143,68 @@ fn calc_reads_dps_projection_and_dps_reuses_calc_without_a_cache() {
     let python = std::env::var_os("NTE_CALC_LEASE_PYTHON").unwrap();
     let package = calc.join("third_party/native-capture/capture");
     let (root, cache, game) = fixture();
-    let calc_set = read_local_proxy_manifest(&package).unwrap();
-    assert!(calc_set.release.matches_installed(&package).unwrap());
     fs::create_dir(game.join("plugins")).unwrap();
     for path in CATALOG_DLL_PATHS {
         fs::copy(package.join(path), game.join(path)).unwrap();
     }
-    fs::copy(package.join(MANIFEST), game.join(MANIFEST)).unwrap();
     assert!(verify_existing_shared_proxy(&game, &cache).unwrap());
+    let view = MarketView::inspect(&game, &cache).unwrap();
+    let (mut host, _) = component_fixture(ComponentKind::Host);
+    assert_eq!(
+        view.status(&cache, &host, false),
+        Some(MarketDeployment::Reused)
+    );
+    let deployed = file_version(&game.join("d3d12.dll"), "d3d12.dll").unwrap();
+    host.component_version = Some(Version::new(6, deployed.minor, deployed.patch + 1));
+    assert_eq!(
+        view.status(&cache, &host, false),
+        Some(MarketDeployment::UpdateAvailable)
+    );
+    host.component_version = Some(deployed);
+    assert_eq!(
+        view.status(&cache, &host, false),
+        Some(MarketDeployment::Reused)
+    );
+    assert!(!game.join(MANIFEST).exists());
+    assert!(file_version(&game.join(CATALOG_DLL_PATHS[1]), CATALOG_DLL_PATHS[2]).is_none());
     assert!(!game.join(PROXY_RECEIPT).exists());
     assert!(uninstall_proxy(&cache, &game).is_err());
-    fs::write(game.join(MANIFEST), calc_set.game_manifest().unwrap()).unwrap();
+    let mut candidate = SharedRelease {
+        members: BTreeMap::new(),
+    };
+    for (path, entry) in files(&game).unwrap() {
+        fs::copy(game.join(path), cache.join(path)).unwrap();
+        fs::remove_file(game.join(path)).unwrap();
+        candidate.members.insert(path.to_owned(), entry);
+    }
+    let empty = MarketView::inspect(&game, &cache).unwrap();
+    assert_eq!(empty.status(&cache, &host, false), None);
+    assert_eq!(
+        empty.status(&cache, &host, true),
+        Some(MarketDeployment::PendingDeployment)
+    );
+    assert!(
+        super::deploy_candidate(
+            &cache,
+            &game,
+            || true,
+            candidate,
+            &Minimums::new(None).unwrap(),
+            file_version
+        )
+        .unwrap()
+    );
+    assert!(game.join(PROXY_RECEIPT).exists());
     let script = r#"
 import sys
 from pathlib import Path
 from src.integrations.components.native_plugin_bundle import inspect_native_plugin_bundle
-from src.integrations.components.shared_catalog_discovery import inspect_calc_shared_directory, prepare_shared_proxy_update
+from src.integrations.components.shared_catalog_discovery import prepare_shared_proxy_update
 root=Path.cwd()
 game=Path(sys.argv[1])
 bundle=inspect_native_plugin_bundle(root)
 assert bundle.ready
-assert len(inspect_calc_shared_directory(game,bundle).members)==4
+assert len(prepare_shared_proxy_update(root,game,bundle).verified)==4
 assert not prepare_shared_proxy_update(root,game,bundle).changes_files
 "#;
     let status = std::process::Command::new(python)
@@ -165,13 +214,15 @@ assert not prepare_shared_proxy_update(root,game,bundle).changes_files
         .status()
         .unwrap();
     assert!(status.success());
+    uninstall_proxy(&cache, &game).unwrap();
+    assert!(!game.join("d3d12.dll").exists());
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn legacy_receipt_migrates_only_unchanged_dps_files() {
     let (root, cache, game) = fixture();
-    offer(&cache, 1);
+    offer(&cache, 0);
     deploy_proxy(&cache, &game, false).unwrap();
     let before = fs::read(game.join(PROXY_RECEIPT)).unwrap();
     let floors = Minimums::new(None).unwrap();
@@ -183,7 +234,7 @@ fn legacy_receipt_migrates_only_unchanged_dps_files() {
     assert_eq!(fs::read(game.join(PROXY_RECEIPT)).unwrap(), before);
     fs::write(&combat, original).unwrap();
     assert!(deploy_candidate(&cache, &game, || true, offer(&cache, 2), &floors).unwrap());
-    assert!(verify_existing_shared_proxy(&game, &cache).unwrap());
+    assert_eq!(files(&game).unwrap().len(), 4);
     assert_ne!(fs::read(game.join(PROXY_RECEIPT)).unwrap(), before);
     uninstall_proxy(&cache, &game).unwrap();
     fs::remove_dir_all(root).unwrap();
@@ -195,24 +246,25 @@ fn equal_precedence_does_not_transfer_ownership_and_a_hole_cannot_downgrade() {
     let floors = Minimums::new(None).unwrap();
     fs::create_dir(game.join("plugins")).unwrap();
     let installed = offer(&game, 3);
-    fs::write(game.join(MANIFEST), &installed.raw).unwrap();
-    let market = offer(&cache, 4);
-    let candidate = LocalSet::decode(
-        String::from_utf8(market.raw)
-            .unwrap()
-            .replace("6.1.4", "6.1.3+dps.local")
-            .into_bytes(),
-    )
-    .unwrap();
-    assert_ne!(installed.release, candidate.release);
+    let candidate = offer(&cache, 3);
+    let mut bytes = fs::read(cache.join("d3d12.dll")).unwrap();
+    bytes[181] ^= 1;
+    fs::write(cache.join("d3d12.dll"), &bytes).unwrap();
+    let mut candidate = candidate;
+    candidate.members.get_mut("d3d12.dll").unwrap().sha256 = Sha256::digest(bytes).into();
+    assert_ne!(installed, candidate);
     assert!(!deploy_candidate(&cache, &game, || false, candidate, &floors).unwrap());
     assert!(!game.join(PROXY_RECEIPT).exists());
-    assert!(installed.release.matches_installed(&game).unwrap());
+    assert_eq!(
+        files(&game).unwrap()["d3d12.dll"],
+        installed.members["d3d12.dll"]
+    );
     let training = game.join(CATALOG_DLL_PATHS[3]);
     fs::remove_file(&training).unwrap();
-    assert!(deploy_candidate(&cache, &game, || true, offer(&cache, 2), &floors).is_err());
+    let raised = Minimums::new(Some(&json!({"plugins/NTE_PluginTraining.dll":"6.1.3"}))).unwrap();
+    assert!(deploy_candidate(&cache, &game, || true, offer(&cache, 2), &raised).is_err());
     assert!(!training.exists());
-    assert_eq!(fs::read(game.join(MANIFEST)).unwrap(), installed.raw);
+    assert!(!game.join(MANIFEST).exists());
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -221,21 +273,45 @@ fn interrupted_receipt_publication_restores_dlls_and_manifest() {
     let (root, cache, game) = fixture();
     fs::create_dir(game.join("plugins")).unwrap();
     let installed = offer(&game, 1);
-    fs::write(game.join(MANIFEST), &installed.raw).unwrap();
     let next = offer(&cache, 2);
-    let plan = stage_shared_proxy_files(
-        &cache,
-        &game,
-        &next.release,
-        &installed.verified_files(&game).unwrap(),
-        next.game_manifest().unwrap(),
-        Some(&installed.raw),
-    )
-    .unwrap();
+    let plan = stage_shared_proxy_files(&cache, &game, &next, &files(&game).unwrap()).unwrap();
     fs::create_dir(game.join(PROXY_RECEIPT)).unwrap();
     assert!(publish_proxy_files(&game, &plan, Some(vec![1])).is_err());
-    assert_eq!(fs::read(game.join(MANIFEST)).unwrap(), installed.raw);
-    assert!(installed.release.matches_installed(&game).unwrap());
+    assert!(!game.join(MANIFEST).exists());
+    assert_eq!(
+        files(&game).unwrap()["d3d12.dll"],
+        installed.members["d3d12.dll"]
+    );
     assert!(!game.join(".nte-shared-switch").exists());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn malformed_floors_do_not_silently_disable_policy() {
+    for v in ["6.2.0-beta", "7.1.0", "6.65536.1", "6.1.0+x"] {
+        assert!(Minimums::new(Some(&json!({"d3d12.dll":v}))).is_err());
+    }
+    assert!(Minimums::new(Some(&json!({"unknown":"6.1.1"}))).is_err());
+    assert_eq!(
+        Minimums::new(Some(&json!({"d3d12.dll":"6.0.0"})))
+            .unwrap()
+            .0["d3d12.dll"],
+        Version::new(6, 1, 1)
+    );
+}
+
+#[test]
+fn market_item_names_match_precise_shared_slots() {
+    let (mut item, _) = component_fixture(ComponentKind::Plugin);
+    for (idx, id) in ["nte_plugincombat", "nte_pluginuser", "nte_plugintraining"]
+        .iter()
+        .enumerate()
+    {
+        item.id = id.to_string();
+        assert_eq!(shared_slot(&item), Some(CATALOG_DLL_PATHS[idx + 1]));
+    }
+    item.id = "nte-host".to_string();
+    assert_eq!(shared_slot(&item), None);
+    item.component = ComponentKind::Host;
+    assert_eq!(shared_slot(&item), Some(CATALOG_DLL_PATHS[0]));
 }

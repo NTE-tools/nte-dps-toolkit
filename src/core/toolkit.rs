@@ -1,7 +1,13 @@
 //! Bounded adapter for UE Tools combat report schema 14, independent of packet
 //! decoding. Unobserved identities stay unknown; gaps are errors, never zeros.
+#[path = "toolkit_hud_presence.rs"]
+pub mod hud_presence;
 #[path = "toolkit_stream.rs"]
 mod stream;
+pub(crate) use stream::run as run_with_diagnostics;
+
+/// No arbitrary transport text, IDs or payloads may cross the diagnostic boundary.
+pub type PluginFailureSink = fn(&'static str, ToolkitError, Option<(i64, &'static str)>);
 use crate::{
     engine::{
         capture::EngineEventSink,
@@ -740,7 +746,7 @@ pub fn run(
     router: Arc<super::equipment_rpc::Router>,
     catalog: Arc<crate::engine::parser::AbilityCatalog>,
 ) {
-    stream::run(pid, sender, stop, router, catalog);
+    stream::run(pid, sender, stop, router, catalog, |_, _, _| {});
 }
 
 #[cfg(test)]

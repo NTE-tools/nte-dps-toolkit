@@ -277,6 +277,75 @@ fn overlapped_read_exact(
     Ok(operation.buffer)
 }
 
+/// A presence handle, not a thread-owned mutex. Only native battle recording
+/// participates; a HUD, inventory query or idle application never takes it.
+#[cfg(feature = "desktop")]
+type Marker = std::os::windows::io::OwnedHandle;
+
+#[cfg(feature = "desktop")]
+pub(crate) fn reserve_battle(pid: u32) -> io::Result<Option<(Marker, Marker)>> {
+    let Some(battle) = reserve_marker("BattleCapture", pid)? else {
+        return Ok(None);
+    };
+    // Only the winning plugin recording asks Calc to yield. Both handles
+    // follow the producer, including failed starts and process termination.
+    Ok(reserve_marker("DpsBattle", pid)?.map(|request| (request, battle)))
+}
+
+#[cfg(feature = "desktop")]
+fn reserve_marker(kind: &str, pid: u32) -> io::Result<Option<Marker>> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle as Reservation};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, SetLastError},
+        System::Threading::{CreateMutexExW, SYNCHRONIZATION_SYNCHRONIZE},
+    };
+
+    let name: Vec<u16> = format!("Local\\NTE.{kind}.v1.{pid}\0")
+        .encode_utf16()
+        .collect();
+    // SAFETY: terminated name, no inherited handle, no thread ownership.
+    // Read the creation result before calling any other Win32 function.
+    unsafe {
+        SetLastError(0);
+        let raw = CreateMutexExW(ptr::null(), name.as_ptr(), 0, SYNCHRONIZATION_SYNCHRONIZE);
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+        let handle = Reservation::from_raw_handle(raw);
+        Ok((!existing).then_some(handle))
+    }
+}
+
+fn pipe_name(pid: u32, created: u64) -> Vec<u16> {
+    format!("\\\\.\\pipe\\nte.capture.v1.{pid}.{created}")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect()
+}
+
+// A non-recording Calc session can hold the single provider connection. Do
+// not label that as a battle owner or discard the current report on a busy pipe.
+#[cfg(feature = "desktop")]
+pub(crate) fn connection_busy(pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT, GetLastError},
+        System::Pipes::WaitNamedPipeW,
+    };
+    let Some(created) = super::toolkit::creation_time(pid) else {
+        return false;
+    };
+    let name = pipe_name(pid, created);
+    // Available pipes return immediately. Give Calc a bounded window to drain
+    // its automatic inventory lease; never disconnect a busy provider.
+    const HANDOFF_MS: u32 = 1800;
+    // SAFETY: read-only availability probe; NUL-terminated, timeout in ms.
+    unsafe {
+        WaitNamedPipeW(name.as_ptr(), HANDOFF_MS) == 0
+            && matches!(GetLastError(), ERROR_PIPE_BUSY | ERROR_SEM_TIMEOUT)
+    }
+}
+
 pub struct CapturePipe {
     handle: HANDLE,
     host_identity: (u32, u64),
@@ -298,10 +367,7 @@ impl CapturePipe {
             return Err(ToolkitError::Unavailable);
         }
         let (pid, created) = host_identity;
-        let name: Vec<u16> = format!("\\\\.\\pipe\\nte.capture.v1.{pid}.{created}")
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        let name = pipe_name(pid, created);
         // SAFETY: terminated name; the handle is exclusively owned, and all I/O uses
         // stable owned OVERLAPPED buffers with cancellation/drain in shared helpers.
         let handle = unsafe {
@@ -472,4 +538,59 @@ mod tests {
             *guard = None;
         }
     }
+}
+
+#[cfg(all(test, feature = "desktop"))]
+#[test]
+#[ignore = "requires a Calc checkout and its Python environment"]
+fn calc_and_dps_share_native_battle_reservation() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::var_os("NTE_CALC_LEASE_PYTHON").unwrap())
+        .current_dir(std::env::var_os("NTE_CALC_LEASE_WORKTREE").unwrap())
+        .args([
+            "-B",
+            "-u",
+            "-c",
+            r#"
+from src.integrations.game_runtime import native_capture_process as game
+import os
+game.native_game_pid = os.getpid
+with game.reserve_native_battle():
+    print(os.getpid())
+    input()
+print('released')
+input()
+try:
+    with game.reserve_native_battle():
+        raise AssertionError('Calc stole DPS recording')
+except game.NativeBattleInUse:
+    assert game.dps_battle_requested(os.getpid())
+    assert not game.dps_battle_requested(os.getpid()+1)
+    print('blocked')
+input()
+with game.reserve_native_battle():
+    assert not game.dps_battle_requested(os.getpid())
+    print('recovered')
+"#,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The Windows venv launcher PID may differ from the interpreter owning the reservation.
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut input = child.stdin.take().unwrap();
+    let pid: u32 = output.next().unwrap().unwrap().parse().unwrap();
+    assert!(reserve_battle(pid).unwrap().is_none());
+    assert!(reserve_battle(pid + 1).unwrap().is_some());
+    writeln!(input).unwrap();
+    assert_eq!(output.next().unwrap().unwrap(), "released");
+    let ours = reserve_battle(pid).unwrap().unwrap();
+    writeln!(input).unwrap();
+    assert_eq!(output.next().unwrap().unwrap(), "blocked");
+    drop(ours);
+    writeln!(input).unwrap();
+    assert_eq!(output.next().unwrap().unwrap(), "recovered");
+    assert!(child.wait().unwrap().success());
 }

@@ -1499,6 +1499,13 @@ fn core_error(code: CoreErrorCode) -> RpcError {
         CoreErrorCode::SystemProbeFailed => {
             RpcError::domain("SYSTEM_PROBE_FAILED", "The system environment probe failed")
         }
+        CoreErrorCode::NativeBattleInUse => RpcError::domain(
+            "NATIVE_BATTLE_IN_USE",
+            "Another tool is recording this battle",
+        ),
+        CoreErrorCode::NativeChannelBusy => {
+            RpcError::domain("NATIVE_CHANNEL_BUSY", "Native game connection in use")
+        }
         CoreErrorCode::CaptureAlreadyRunning => {
             RpcError::domain("CAPTURE_ALREADY_RUNNING", "A capture is already running")
         }

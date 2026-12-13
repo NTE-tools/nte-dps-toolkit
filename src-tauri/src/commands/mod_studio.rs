@@ -21,27 +21,53 @@ pub(crate) async fn get_mod_market_catalog(
     window: WebviewWindow,
 ) -> Result<ModMarketCatalogSnapshot, CommandError> {
     console::validate_window(&window)?;
-    let _ = state;
+    let state = state.inner().clone();
     let directory = nte_dps_tool::storage::paths::toolkit_dir();
     tauri::async_runtime::spawn_blocking(move || {
         let (catalog, raw) = fetch_mod_market_reply()?;
-        let refresh =
-            nte_dps_tool::core::mod_market::needs_shared_catalog_refresh(&directory, &raw)
-                .map_err(CommandError::from_mod_market)?;
+        nte_dps_tool::core::mod_market::remember_market_catalog(&directory, &raw)
+            .map_err(CommandError::from_mod_market)?;
+        let runtime = directory.join("game");
+        let view = if state.mod_studio_loading_method()
+            == nte_dps_tool::storage::config::ModStudioLoadingMethod::Proxy
+        {
+            let selected = state.proxy_game_directory();
+            nte_dps_tool::platform::game_directory::market_game_directory(
+                selected.as_deref().map(std::path::Path::new),
+            )
+            .and_then(|game| {
+                nte_dps_tool::core::mod_market::MarketView::inspect(&game, &runtime).ok()
+            })
+        } else {
+            None
+        };
         Ok(ModMarketCatalogSnapshot::from_catalog(catalog, |item| {
-            match nte_dps_tool::core::mod_market::read_installed_component(&directory, item) {
-                Ok(Some(bytes)) => ModMarketLocalStateSnapshot::Installed {
-                    enabled: None,
-                    current: !(refresh
-                        && item.component == nte_dps_tool::core::mod_market::ComponentKind::Host)
-                        && mod_market_package_is_current(item, &bytes),
-                },
-                Ok(None) => ModMarketLocalStateSnapshot::NotInstalled,
-                Err(_) => ModMarketLocalStateSnapshot::Unreadable {
-                    code: "mod_workspace_read_failed",
-                    message_key: "Failed to read the Mod workspace.",
-                },
-            }
+            let local =
+                match nte_dps_tool::core::mod_market::read_installed_component(&directory, item) {
+                    Ok(Some(bytes)) => ModMarketLocalStateSnapshot::Installed {
+                        enabled: None,
+                        current: mod_market_package_is_current(item, &bytes),
+                    },
+                    Ok(None) => ModMarketLocalStateSnapshot::NotInstalled,
+                    Err(_) => ModMarketLocalStateSnapshot::Unreadable {
+                        code: "mod_workspace_read_failed",
+                        message_key: "Failed to read the Mod workspace.",
+                    },
+                };
+            let deployment = match local {
+                ModMarketLocalStateSnapshot::Unreadable { .. } => None,
+                _ => view.as_ref().and_then(|v| {
+                    v.status(
+                        &runtime,
+                        item,
+                        matches!(
+                            local,
+                            ModMarketLocalStateSnapshot::Installed { current: true, .. }
+                        ),
+                    )
+                }),
+            };
+            (local, deployment)
         }))
     })
     .await

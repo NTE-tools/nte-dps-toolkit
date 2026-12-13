@@ -51,6 +51,10 @@ pub enum CoreErrorCode {
     SystemProbeFailed,
     /// A capture is already active for this controller.
     CaptureAlreadyRunning,
+    /// Another client reserved this game's native recording.
+    NativeBattleInUse,
+    /// The single provider channel is busy without a battle reservation.
+    NativeChannelBusy,
     /// No capture is active for this controller.
     CaptureNotRunning,
     /// The live-capture runtime detected poisoned authoritative or lifecycle

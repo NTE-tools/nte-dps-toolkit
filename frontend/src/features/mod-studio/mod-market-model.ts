@@ -90,5 +90,6 @@ export function filterModMarketItems(
 
 // Use the backend's verified content comparison, never compare version labels.
 export function hasModMarketUpdate(item: ModMarketItemSnapshot): boolean {
+  if (item.deployment) return item.deployment === "updateAvailable";
   return item.localState.status === "installed" && !item.localState.current;
 }

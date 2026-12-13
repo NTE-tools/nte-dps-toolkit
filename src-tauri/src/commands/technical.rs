@@ -110,7 +110,7 @@ pub(crate) fn set_hud_width(
 }
 
 #[tauri::command]
-pub(crate) fn start_hud_capture(
+pub(crate) async fn start_hud_capture(
     app: AppHandle,
     state: State<'_, AppState>,
     window: WebviewWindow,
@@ -119,7 +119,7 @@ pub(crate) fn start_hud_capture(
     // Starting a new capture from the compact HUD is an explicit new-session
     // action. Replace the stopped session instead of surfacing the main-window
     // confirmation flow, which the HUD cannot present.
-    state.request_capture_start(true)?;
+    state.start_capture_off_ui(true).await?;
     island::publish_notice(
         &app,
         state.inner(),
